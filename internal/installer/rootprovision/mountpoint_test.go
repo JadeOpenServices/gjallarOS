@@ -117,7 +117,7 @@ func TestProvisionStopsOnUnsafeMountPoint(t *testing.T) {
 
 	r := runner("btrfs")
 	var out bytes.Buffer
-	_, err := provision(context.Background(), Input{Plan: testPlan("btrfs"), Passphrase: []byte("SYNTHETIC"), Out: &out}, r)
+	_, err := provision(context.Background(), Input{Plan: testPlan("btrfs"), Passphrase: []byte("SYNTHETIC"), Out: &out}, r, r)
 	if err == nil || !strings.Contains(err.Error(), "SYNTHETIC unsafe") {
 		t.Fatalf("unsafe mount point accepted: %v", err)
 	}

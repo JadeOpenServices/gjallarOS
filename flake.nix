@@ -398,6 +398,11 @@
           tpm2ClearModule = ./system/security/secure-boot/tpm2-clear.nix;
         };
 
+        root-key-check = import ./tests/nix/root-key-check.nix {
+          inherit pkgs;
+          keyCheckModule = ./system/security/root-key-check.nix;
+        };
+
         snapshots = import ./tests/nix/snapshots.nix {
           inherit nixpkgs system;
           snapshotsModule = ./system/services/snapshots.nix;

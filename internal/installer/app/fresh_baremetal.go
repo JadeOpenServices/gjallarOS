@@ -268,6 +268,10 @@ func runFreshBareMetal(
 	}
 	reportDroppedSwap(out, generated.DroppedSwap)
 
+	if err := writeRootKeyCheck(repo, rootResult.KeyCheck); err != nil {
+		return freshBareMetalResult{}, err
+	}
+
 	fmt.Fprintln(out, "STAGE: installing gjallarOS into prepared target")
 	installlog.Mark(installlog.NixOSInstallStarted)
 

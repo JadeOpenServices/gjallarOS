@@ -132,21 +132,21 @@ in
   # path, and a failed TPM unlock asks for a "LUKS2 token PIN" although the
   # human passphrase is what it accepts (e2e-target, 2026-10-05). That path
   # also asks for a startup PIN forever and never falls back to the recovery
-  # key (e2e-fw13, 2026-10-09). systemd skips it when it measures the volume
-  # key into PCR 15, which also tells later boot stages which disk was
-  # opened. PCR 15 is not in the pcrlock policy. tpm2-measure-keyslot-nvpcr
-  # logs which keyslot and kind of key opened the disk (tpm2, or none for a
-  # typed key), so the login card can tell a recovery-key start from a chip
-  # start (Plane 298). systemd ignores a failed measurement, so unlock never
-  # depends on it; the option also makes systemd-cryptsetup use its own TPM2
-  # code instead of the token plugin. Extending the submodule sets these on
-  # every device without reading the attrset back.
+  # key (e2e-fw13, 2026-10-09). tpm2-measure-keyslot-nvpcr logs which keyslot
+  # and kind of key opened the disk (tpm2, or none for a typed key), so the
+  # login card can tell a recovery-key start from a chip start (Plane 298).
+  # systemd ignores a failed measurement, so unlock never depends on it; the
+  # option also makes systemd-cryptsetup use its own TPM2 code instead of the
+  # token plugin. tpm2-measure-pcr=yes (the volume key into PCR 15) is gone:
+  # PCR 15 is not in the pcrlock policy, and new installs check the volume
+  # key with fixate-volume-key= instead (root-key-check.nix, L212). Extending
+  # the submodule sets these on every device without reading the attrset
+  # back.
   options.boot.initrd.luks.devices = lib.mkOption {
     type = lib.types.attrsOf (
       lib.types.submodule {
         config.crypttabExtraOpts = lib.mkIf tpm2Enabled [
           "tpm2-device=auto"
-          "tpm2-measure-pcr=yes"
           "tpm2-measure-keyslot-nvpcr=yes"
         ];
       }

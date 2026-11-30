@@ -921,6 +921,25 @@ the new EFI system partition and clears that partition, so the next start
 does not land in a half-installed system. The rest of the disk keeps what
 was written until the next install.
 
+### Disk key check at start
+
+A new install records a check value for the encrypted system disk in
+`generated/root-key-check.json`. At every start, once the disk is open,
+systemd checks the disk's key against that value. If they differ, the start
+stops there and nothing on the disk runs. The value is not the key and
+cannot open the disk. It stays on the machine.
+
+The PIN, the security chip and the recovery key all open the same key, so
+they all pass the check. Installs made before this check have no value and
+start as before; installing again adds it.
+
+Changing the disk's key itself, for example with `cryptsetup reencrypt`,
+makes the stored value wrong, and the next start stops. gjallarOS has no
+command that changes the key or writes a new value. If you change the key
+by hand anyway, first remove `generated/root-key-check.json` from
+`/etc/gjallar/system` and rebuild with `gjallarctl rebuild`. The check is
+then off until the next install.
+
 ### USB trust
 
 On machines with an ODDC model the installer asks about USB devices as one

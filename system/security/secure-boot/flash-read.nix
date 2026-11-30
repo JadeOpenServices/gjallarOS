@@ -22,8 +22,8 @@ lib.mkIf (settings.firmwareFlashReadEntry or false) {
     # PIN and tries=0 systemd took that as a wrong PIN and asked again
     # forever (e2e-fw13, 2026-10-12). Filtered from the parent's options
     # because installers before 2026-10-09 also wrote tpm2-device=auto into
-    # generated/hardware.nix. tpm2-measure-pcr=yes still keeps the token
-    # module out, so the passphrase prompt comes first.
+    # generated/hardware.nix. tpm2-measure-keyslot-nvpcr=yes still keeps the
+    # token module out, so the passphrase prompt comes first.
     boot.initrd.luks.devices = lib.mapAttrs (_: device: {
       crypttabExtraOpts = lib.mkForce (lib.remove "tpm2-device=auto" device.crypttabExtraOpts);
     }) config.boot.initrd.luks.devices;

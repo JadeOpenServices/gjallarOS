@@ -26,6 +26,7 @@ buildGoModule {
       ../../cmd
       ../../internal/ai
       ../../internal/binarycache
+      ../../internal/capped
       ../../internal/devgate
       ../../internal/gittest
       ../../internal/hardware
@@ -39,6 +40,7 @@ buildGoModule {
       ../../internal/noctalia
       ../../internal/oddccli
       ../../internal/preset
+      ../../internal/rootformat
       ../../internal/safefs
       ../../internal/settings
       ../../internal/snapshots

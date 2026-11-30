@@ -13,6 +13,9 @@
 #
 # cryptsetup and util-linux are baked in by store path for the move
 # helper, which runs them as root: nothing is looked up through PATH (L114).
+# gjallar-root-format, the root step that formats, checks and opens a new
+# root container, gets cryptsetup the same way (L212). The installer starts
+# it only by its own store path.
 # nix is baked in the same way for the store export's confined unit (L62),
 # git and bash for the repository copy (L63): root's git steps and the
 # confined pack unit's script.
@@ -49,6 +52,7 @@ gjallarctl.overrideAttrs (old: {
     "cmd/gjallar-recovery-maintenance"
     "cmd/gjallar-stick"
     "cmd/gjallar-move-helper"
+    "cmd/gjallar-root-format"
   ];
 
   # The installer runs gjallarctl, which no longer sits next to it.
@@ -66,6 +70,8 @@ gjallarctl.overrideAttrs (old: {
       "-X github.com/JadeOpenServices/gjallarOS/internal/installer/move/repocopy.Git=${lib.getExe' git "git"}"
       "-X github.com/JadeOpenServices/gjallarOS/internal/installer/move/repocopy.Shell=${lib.getExe' bash "bash"}"
       "-X github.com/JadeOpenServices/gjallarOS/internal/installer/move.HelperPath=${placeholder "out"}/bin/gjallar-move-helper"
+      "-X github.com/JadeOpenServices/gjallarOS/internal/rootformat.Cryptsetup=${lib.getExe' cryptsetup "cryptsetup"}"
+      "-X github.com/JadeOpenServices/gjallarOS/internal/installer/rootprovision.FormatHelper=${placeholder "out"}/bin/gjallar-root-format"
     ]
     ++ lib.optional (
       oddc != null

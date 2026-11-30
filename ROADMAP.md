@@ -2606,8 +2606,9 @@ wire between the CPU and a separate TPM chip.
     object. systemd's comment says this is against an active interposer
     that relays to the real chip.
   - e2e-fw13 token (2026-10-21): `tpm2_srk` present, `tpm2-pin` true,
-    `tpm2_salt`, `tpm2_pcrlock`. Secure Boot keys are our own, and
-    `tpm2-measure-pcr=yes` extends PCR 15 after unlock.
+    `tpm2_salt`, `tpm2_pcrlock`. Secure Boot keys are our own. PCR 15 is
+    no longer extended after unlock (2026-11-30): new installs check the
+    volume key with `fixate-volume-key=` instead (L212).
 - **Settings key** (`systemd-creds`, credstore): the same systemd code.
 - **USB trust signing** (`tpm2_sign`, `tpm2_readpublic`): no secret
   crosses the wire, only the message digest and the signature. The public

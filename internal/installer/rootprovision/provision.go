@@ -1,6 +1,8 @@
 // Package rootprovision creates the encrypted gjallarOS root filesystem.
 //
-// Secrets are supplied to cryptsetup only through stdin. They are never part
+// One root step, gjallar-root-format, formats, checks and opens the root
+// container (L212). The passphrase reaches it only through stdin, and only
+// the LUKS UUID and the volume key check come back. Secrets are never part
 // of the canonical disk plan, command-line arguments, generated Nix
 // configuration, or package output.
 package rootprovision
@@ -16,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootformat"
 )
 
 const mountPoint = "/mnt"
@@ -57,6 +60,9 @@ type Result struct {
 	Filesystem    string
 	LUKSUUID      string
 	StableDevice  string
+	// KeyCheck is the fixate-volume-key= value for /etc/crypttab: systemd
+	// stops the boot when the disk opens with any other volume key.
+	KeyCheck string
 }
 
 type commandRunner interface {
@@ -91,13 +97,14 @@ func (execRunner) Output(
 }
 
 func Provision(ctx context.Context, input Input) (Result, error) {
-	return provision(ctx, input, execRunner{})
+	return provision(ctx, input, execRunner{}, execFormatter{})
 }
 
 func provision(
 	ctx context.Context,
 	input Input,
 	runner commandRunner,
+	fmtr formatter,
 ) (Result, error) {
 	if input.Out == nil {
 		return Result{}, fmt.Errorf("root provisioning output writer is required")
@@ -118,6 +125,15 @@ func provision(
 
 	root := input.Plan.Root
 	part := root.Partition
+	// The key check is bound to the mapping name, and the root step opens
+	// only this one.
+	if root.Encryption.MappingName != rootformat.Mapping {
+		return Result{}, fmt.Errorf(
+			"root mapping name %q is not %q",
+			root.Encryption.MappingName,
+			rootformat.Mapping,
+		)
+	}
 
 	stablePart := "/dev/disk/by-partuuid/" + strings.ToLower(part.PARTUUID)
 	raw, err := runner.Output(ctx, "readlink", "-f", stablePart)
@@ -174,24 +190,19 @@ func provision(
 
 	// Human passphrase becomes the initial LUKS2 keyslot. No TPM enrollment
 	// happens here; later diskcrypto/systemd tooling can enroll TPM2 while
-	// retaining this recovery-capable human credential.
-	if err := runner.RunInput(
-		ctx,
-		secret,
-		"sudo",
-		"cryptsetup",
-		"luksFormat",
-		"--type",
-		"luks2",
-		"--batch-mode",
-		"--key-file",
-		"-",
-		partition,
-	); err != nil {
-		return Result{}, fmt.Errorf("create LUKS2 root container: %w", err)
+	// retaining this recovery-capable human credential. The root step also
+	// opens the container, on the same partition it formatted.
+	formatted, err := fmtr.Format(ctx, rootformat.Request{
+		Partition: partition,
+		Size:      part.SizeBytes,
+		Key:       secret,
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("create and open LUKS2 root container: %w", err)
 	}
 
-	opened := false
+	// The root step left the container open.
+	opened := true
 	mounted := false
 
 	// The cleanup must also run once an interrupt cancelled ctx.
@@ -211,22 +222,10 @@ func provision(
 		}
 	}
 
-	if err := runner.RunInput(
-		ctx,
-		secret,
-		"sudo",
-		"cryptsetup",
-		"open",
-		"--type",
-		"luks2",
-		"--key-file",
-		"-",
-		partition,
-		root.Encryption.MappingName,
-	); err != nil {
-		return Result{}, fmt.Errorf("open LUKS2 root container: %w", err)
+	if err := formatted.Check(); err != nil {
+		cleanup()
+		return Result{}, fmt.Errorf("create and open LUKS2 root container: %w", err)
 	}
-	opened = true
 
 	label := strings.TrimSpace(part.Filesystem.Label)
 
@@ -276,23 +275,6 @@ func provision(
 		return Result{}, fmt.Errorf("make @ the default subvolume: %w", err)
 	}
 
-	uuidRaw, err := runner.Output(
-		ctx,
-		"sudo",
-		"cryptsetup",
-		"luksUUID",
-		partition,
-	)
-	if err != nil {
-		cleanup()
-		return Result{}, fmt.Errorf("read LUKS2 UUID: %w", err)
-	}
-	luksUUID := strings.TrimSpace(string(uuidRaw))
-	if luksUUID == "" {
-		cleanup()
-		return Result{}, fmt.Errorf("cryptsetup returned an empty LUKS UUID")
-	}
-
 	fmt.Fprintf(
 		input.Out,
 		"PASS: encrypted root mounted at %s; LUKS2 identity ready for future TPM enrollment\n",
@@ -304,8 +286,9 @@ func provision(
 		MapperPath:    mapperPath,
 		MountPoint:    mountPoint,
 		Filesystem:    fs,
-		LUKSUUID:      luksUUID,
-		StableDevice:  "/dev/disk/by-uuid/" + luksUUID,
+		LUKSUUID:      formatted.LUKSUUID,
+		StableDevice:  "/dev/disk/by-uuid/" + formatted.LUKSUUID,
+		KeyCheck:      formatted.KeyCheck,
 	}, nil
 }
 

@@ -29,6 +29,7 @@
     ./security/local-hardening.nix
     ./security/console-lockdown.nix
     ./security/disk-unlock.nix
+    (lib.modules.importApply ./security/root-key-check.nix ../generated/root-key-check.json)
     ./security/touch-unlock.nix
     ./security/keyring.nix
     ./security/security-notice.nix
