@@ -27,7 +27,16 @@ type Options struct {
 	Unattended bool
 }
 
+// Recheck reads the target disk again, the same way it was read for the
+// plan.
+type Recheck func(context.Context) (targetdisk.Result, error)
+
 // Confirm validates and displays the exact intended destructive plan.
+//
+// A person can take minutes to answer the prompts, and in that time another
+// disk can take the target's name (L213). So once the answers are in, the
+// disk is read again with recheck and must still match the plan, device
+// number and disk sequence number included.
 //
 // No destructive operation is performed here.
 func Confirm(
@@ -36,8 +45,13 @@ func Confirm(
 	out io.Writer,
 	plan diskplan.Plan,
 	observed targetdisk.Result,
+	recheck Recheck,
 	options Options,
 ) error {
+	if recheck == nil {
+		return fmt.Errorf("no way to read the target disk again after the prompts")
+	}
+
 	if err := plan.Validate(); err != nil {
 		return fmt.Errorf("validate destructive installation plan: %w", err)
 	}
@@ -53,7 +67,7 @@ func Confirm(
 			out,
 			"UNATTENDED: explicit unattendedInstall=true authorizes destructive installation.",
 		)
-		return nil
+		return checkAgain(ctx, plan.TargetDisk, recheck)
 	}
 
 	checked, err := ui.Confirm(
@@ -86,7 +100,21 @@ func Confirm(
 		return fmt.Errorf("destructive installation was not authorized")
 	}
 
+	if err := checkAgain(ctx, plan.TargetDisk, recheck); err != nil {
+		return err
+	}
 	fmt.Fprintf(out, "Confirmed: everything on %s will be erased.\n", plan.TargetDisk.Path)
+	return nil
+}
+
+func checkAgain(ctx context.Context, planned diskplan.Disk, recheck Recheck) error {
+	again, err := recheck(ctx)
+	if err != nil {
+		return fmt.Errorf("read the target disk again after the prompts: %w", err)
+	}
+	if err := validateIdentity(planned, again); err != nil {
+		return fmt.Errorf("%w; nothing was erased", err)
+	}
 	return nil
 }
 
@@ -96,6 +124,24 @@ func validateIdentity(planned diskplan.Disk, observed targetdisk.Result) error {
 			"target disk changed after validation: planned %q, observed %q",
 			planned.Path,
 			observed.Path,
+		)
+	}
+
+	// The device number and disk sequence number tell a disk put in later
+	// apart from the one that was shown, even with the same name, model and
+	// size.
+	if strings.TrimSpace(planned.DevNum) == "" || planned.DiskSeq == 0 {
+		return fmt.Errorf("the plan for %s has no device number and disk sequence number", planned.Path)
+	}
+	if strings.TrimSpace(planned.DevNum) != strings.TrimSpace(observed.DevNum) ||
+		planned.DiskSeq != observed.DiskSeq {
+		return fmt.Errorf(
+			"target disk changed after validation: %s is now device %s with disk sequence number %d, the plan says %s and %d",
+			planned.Path,
+			observed.DevNum,
+			observed.DiskSeq,
+			planned.DevNum,
+			planned.DiskSeq,
 		)
 	}
 

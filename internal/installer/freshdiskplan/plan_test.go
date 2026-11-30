@@ -14,6 +14,8 @@ func observed() targetdisk.Result {
 		Serial:    "SERIAL-1",
 		WWN:       "eui.0011223344556677",
 		SizeBytes: 1000 * 1024 * 1024 * 1024,
+		DevNum:    "259:4",
+		DiskSeq:   7,
 	}
 }
 

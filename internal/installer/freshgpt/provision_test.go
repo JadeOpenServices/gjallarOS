@@ -1,12 +1,16 @@
 package freshgpt
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootdisk"
 )
 
 type fakeRunner struct {
@@ -67,8 +71,10 @@ func plan() diskplan.Plan {
 			Model:       "Test NVMe",
 			Serial:      "SERIAL",
 			WWN:         "eui.0011223344556677",
-			SizeBytes:   10485760000,
+			SizeBytes:   32 * 1024 * 1024 * 1024,
 			GPTDiskGUID: "11111111-2222-4333-8444-555555555555",
+			DevNum:      "259:4",
+			DiskSeq:     17,
 		},
 		ESP: diskplan.Partition{
 			Role:      diskplan.RoleESP,
@@ -106,270 +112,169 @@ func plan() diskplan.Plan {
 	}
 }
 
-func TestProvisionCreatesOnlyCanonicalPartitions(t *testing.T) {
-	p := plan()
+// fakeDisk stands in for the root step and records what it was asked.
+type fakeDisk struct {
+	reqs []rootdisk.Request
+	err  error
+}
 
-	lsblk := fmt.Sprintf(`{
-	  "blockdevices": [{
-	    "path": %q,
-	    "type": "disk",
-	    "size": %d,
-	    "fstype": null,
-	    "pttype": "gpt",
-	    "ptuuid": %q,
-	    "children": [
-	      {
-	        "path": "/dev/nvme1n1p1",
-	        "type": "part",
-	        "size": %d,
-	        "fstype": null,
-	        "partn": 1,
-	        "partlabel": "EFI",
-	        "parttype": %q,
-	        "partuuid": %q
-	      },
-	      {
-	        "path": "/dev/nvme1n1p2",
-	        "type": "part",
-	        "size": %d,
-	        "fstype": null,
-	        "partn": 2,
-	        "partlabel": "GJALLAROS",
-	        "parttype": %q,
-	        "partuuid": %q
-	      },
-	      {
-	        "path": "/dev/nvme1n1p3",
-	        "type": "part",
-	        "size": %d,
-	        "fstype": null,
-	        "partn": 3,
-	        "partlabel": "GJALLAR-RECOVERY",
-	        "parttype": %q,
-	        "partuuid": %q
-	      }
-	    ]
-	  }]
-	}`,
+func (f *fakeDisk) partition(_ context.Context, req rootdisk.Request) error {
+	f.reqs = append(f.reqs, req)
+	return f.err
+}
+
+func verifyKey(p diskplan.Plan) string {
+	return key(
+		"lsblk",
+		"-J",
+		"-b",
+		"-p",
+		"-o",
+		"PATH,TYPE,MAJ:MIN,DISK-SEQ,SIZE,FSTYPE,PTTYPE,PTUUID,PARTN,PARTLABEL,PARTTYPE,PARTUUID",
+		"--",
 		p.TargetDisk.Path,
-		p.TargetDisk.SizeBytes,
-		p.TargetDisk.GPTDiskGUID,
-		p.ESP.SizeBytes,
-		p.ESP.TypeGUID,
-		p.ESP.PARTUUID,
-		p.Root.Partition.SizeBytes,
-		p.Root.Partition.TypeGUID,
-		p.Root.Partition.PARTUUID,
-		p.Recovery.SizeBytes,
-		p.Recovery.TypeGUID,
-		p.Recovery.PARTUUID,
 	)
+}
 
-	r := &fakeRunner{
-		outputs: map[string][]byte{
-			inventoryKey(p): blankInventory(p),
-			key(
-				"lsblk",
-				"-J",
-				"-b",
-				"-p",
-				"-o",
-				"PATH,TYPE,SIZE,FSTYPE,PTTYPE,PTUUID,PARTN,PARTLABEL,PARTTYPE,PARTUUID",
-				"--",
-				p.TargetDisk.Path,
-			): []byte(lsblk),
-		},
+// verifyJSON is what lsblk reports after a good run. espFS is the ESP's
+// file system ("null" for none), majMin and seq the disk's identity.
+func verifyJSON(p diskplan.Plan, espFS, majMin string, seq uint64) []byte {
+	part := func(path string, part diskplan.Partition, fs string) string {
+		return fmt.Sprintf(`{"path":%q,"type":"part","size":%d,"fstype":%s,"partn":%d,"partlabel":%q,"parttype":%q,"partuuid":%q}`,
+			path, part.SizeBytes, fs, part.Number, part.Label, part.TypeGUID, part.PARTUUID)
 	}
+	return []byte(fmt.Sprintf(`{"blockdevices":[{"path":%q,"type":"disk","maj:min":%q,"disk-seq":%d,"size":%d,"fstype":null,"pttype":"gpt","ptuuid":%q,"children":[%s,%s,%s]}]}`,
+		p.TargetDisk.Path, majMin, seq, p.TargetDisk.SizeBytes, p.TargetDisk.GPTDiskGUID,
+		part("/dev/nvme1n1p1", p.ESP, espFS),
+		part("/dev/nvme1n1p2", p.Root.Partition, "null"),
+		part("/dev/nvme1n1p3", *p.Recovery, "null"),
+	))
+}
 
+func run(p diskplan.Plan, lsblk []byte, disk *fakeDisk) (*fakeRunner, Result, error) {
+	r := &fakeRunner{outputs: map[string][]byte{verifyKey(p): lsblk}}
 	var out strings.Builder
-	result, err := provision(
-		context.Background(),
-		Input{Plan: p, Out: &out},
-		r,
-	)
+	res, err := provision(context.Background(), Input{Plan: p, Out: &out}, r, disk.partition)
+	return r, res, err
+}
+
+func TestProvisionAsksTheRootStepForTheCanonicalLayout(t *testing.T) {
+	p := plan()
+	disk := &fakeDisk{}
+	r, result, err := run(p, verifyJSON(p, "null", "259:4", 17), disk)
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	if result.RootPARTUUID != p.Root.Partition.PARTUUID {
 		t.Fatalf("unexpected result: %#v", result)
 	}
 
-	all := make([]string, 0, len(r.calls))
-	for _, call := range r.calls {
-		all = append(all, strings.Join(call, " "))
+	if len(disk.reqs) != 1 {
+		t.Fatalf("root step ran %d times", len(disk.reqs))
 	}
-	joined := strings.Join(all, "\n")
-
-	for _, required := range []string{
-		"sudo sgdisk --zap-all /dev/nvme1n1",
-		"sudo sgdisk --disk-guid=" + p.TargetDisk.GPTDiskGUID,
-		"--new=1:0:+1024M",
-		"--new=2:0:+6144M",
-		"--new=3:0:+12288M",
-		"--partition-guid=1:" + strings.ToLower(p.ESP.PARTUUID),
-		"--partition-guid=2:" + strings.ToLower(p.Root.Partition.PARTUUID),
-		"--partition-guid=3:" + strings.ToLower(p.Recovery.PARTUUID),
-		"sudo partprobe /dev/nvme1n1",
-		"sudo udevadm settle",
-	} {
-		if !strings.Contains(joined, required) {
-			t.Fatalf(
-				"missing command fragment %q\ncalls:\n%s",
-				required,
-				joined,
-			)
+	req := disk.reqs[0]
+	want := rootdisk.Disk{
+		Path: "/dev/nvme1n1", DevNum: "259:4", DiskSeq: 17,
+		Size: p.TargetDisk.SizeBytes, Model: "Test NVMe", Serial: "SERIAL",
+		WWN: "eui.0011223344556677",
+	}
+	if req.Op != rootdisk.OpPartition || req.Disk != want ||
+		req.DiskGUID != p.TargetDisk.GPTDiskGUID || req.ESP != nil {
+		t.Fatalf("unexpected request: %#v", req)
+	}
+	order := []diskplan.Partition{p.ESP, p.Root.Partition, *p.Recovery}
+	if len(req.Partitions) != len(order) {
+		t.Fatalf("request has %d partitions", len(req.Partitions))
+	}
+	for i, part := range order {
+		got := req.Partitions[i]
+		if got.Number != part.Number || got.Size != part.SizeBytes ||
+			got.TypeGUID != strings.ToLower(part.TypeGUID) ||
+			got.Label != part.Label || got.PartUUID != strings.ToLower(part.PARTUUID) {
+			t.Fatalf("partition %d: got %#v, plan %#v", i, got, part)
 		}
 	}
+	// The request must pass the root step's own checks.
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootdisk.ReadRequest(bytes.NewReader(data)); err != nil {
+		t.Fatalf("root step refuses the request: %v", err)
+	}
 
-	firstNew := strings.Index(joined, "--new=")
-	for _, forbidden := range []string{
-		"mkfs",
-		"cryptsetup",
-		"mount ",
-		"wipefs",
-	} {
-		if strings.Contains(joined[firstNew:], forbidden) ||
-			(forbidden != "wipefs" && strings.Contains(joined, forbidden)) {
-			t.Fatalf(
-				"fresh GPT stage performed forbidden operation %q:\n%s",
-				forbidden,
-				joined,
-			)
+	// Nothing by path goes to a root tool from here any more.
+	for _, call := range r.calls {
+		joined := strings.Join(call, " ")
+		if call[0] == "sudo" && joined != "sudo udevadm settle" {
+			t.Fatalf("unexpected root call %q", joined)
 		}
 	}
 }
 
 func TestProvisionRejectsFilesystemAlreadyPresent(t *testing.T) {
 	p := plan()
-
-	lsblk := fmt.Sprintf(`{
-	  "blockdevices": [{
-	    "path": %q,
-	    "type": "disk",
-	    "size": %d,
-	    "pttype": "gpt",
-	    "ptuuid": %q,
-	    "children": [
-	      {
-	        "type":"part",
-	        "size":%d,
-	        "fstype":"vfat",
-	        "partn":1,
-	        "partlabel":"EFI",
-	        "parttype":%q,
-	        "partuuid":%q
-	      },
-	      {
-	        "type":"part",
-	        "size":%d,
-	        "fstype":null,
-	        "partn":2,
-	        "partlabel":"GJALLAROS",
-	        "parttype":%q,
-	        "partuuid":%q
-	      },
-	      {
-	        "type":"part",
-	        "size":%d,
-	        "fstype":null,
-	        "partn":3,
-	        "partlabel":"GJALLAR-RECOVERY",
-	        "parttype":%q,
-	        "partuuid":%q
-	      }
-	    ]
-	  }]
-	}`,
-		p.TargetDisk.Path,
-		p.TargetDisk.SizeBytes,
-		p.TargetDisk.GPTDiskGUID,
-		p.ESP.SizeBytes,
-		p.ESP.TypeGUID,
-		p.ESP.PARTUUID,
-		p.Root.Partition.SizeBytes,
-		p.Root.Partition.TypeGUID,
-		p.Root.Partition.PARTUUID,
-		p.Recovery.SizeBytes,
-		p.Recovery.TypeGUID,
-		p.Recovery.PARTUUID,
-	)
-
-	r := &fakeRunner{
-		outputs: map[string][]byte{
-			inventoryKey(p): blankInventory(p),
-			key(
-				"lsblk",
-				"-J",
-				"-b",
-				"-p",
-				"-o",
-				"PATH,TYPE,SIZE,FSTYPE,PTTYPE,PTUUID,PARTN,PARTLABEL,PARTTYPE,PARTUUID",
-				"--",
-				p.TargetDisk.Path,
-			): []byte(lsblk),
-		},
-	}
-
-	var out strings.Builder
-	_, err := provision(
-		context.Background(),
-		Input{Plan: p, Out: &out},
-		r,
-	)
-	if err == nil {
+	if _, _, err := run(p, verifyJSON(p, `"vfat"`, "259:4", 17), &fakeDisk{}); err == nil {
 		t.Fatal("verification accepted unexpected filesystem")
 	}
 }
 
-func inventoryKey(p diskplan.Plan) string {
-	return key("lsblk", "-J", "-p", "--tree", "-o", "PATH,TYPE", "--", p.TargetDisk.Path)
-}
-
-func blankInventory(p diskplan.Plan) []byte {
-	return []byte(fmt.Sprintf(`{"blockdevices":[{"path":%q,"type":"disk"}]}`, p.TargetDisk.Path))
-}
-
-// A used disk (earlier attempt, or another OS with an ESP at 1 MiB) must have
-// its old signatures erased before the table is zapped; otherwise verify()
-// finds them at the reused offsets and every reinstall fails.
-func TestProvisionErasesOldSignaturesBeforeZap(t *testing.T) {
+// Swap point 2 (L213): a different disk under the same name after the
+// root step has let go.
+func TestProvisionRejectsSwapAfterPartitioning(t *testing.T) {
 	p := plan()
-	r := &fakeRunner{outputs: map[string][]byte{
-		inventoryKey(p): []byte(fmt.Sprintf(`{"blockdevices":[{"path":%q,"type":"disk","children":[
-			{"path":"/dev/nvme1n1p1","type":"part"},
-			{"path":"/dev/nvme1n1p2","type":"part","children":[{"path":"/dev/mapper/old","type":"crypt"}]}]}]}`,
-			p.TargetDisk.Path)),
-	}}
-	var out strings.Builder
-	_, _ = provision(context.Background(), Input{Plan: p, Out: &out}, r)
+	for _, tc := range []struct {
+		majMin string
+		seq    uint64
+	}{{"259:4", 18}, {"259:6", 17}, {"", 0}} {
+		_, _, err := run(p, verifyJSON(p, "null", tc.majMin, tc.seq), &fakeDisk{})
+		if err == nil || !strings.Contains(err.Error(), "no longer the disk") {
+			t.Fatalf("%s/%d: got %v", tc.majMin, tc.seq, err)
+		}
+	}
+}
 
-	var calls []string
-	for _, call := range r.calls {
-		calls = append(calls, strings.Join(call, " "))
+func TestProvisionStopsWhenTheRootStepFails(t *testing.T) {
+	p := plan()
+	disk := &fakeDisk{err: errors.New("not the disk that was confirmed")}
+	r, _, err := run(p, verifyJSON(p, "null", "259:4", 17), disk)
+	if err == nil || !strings.Contains(err.Error(), "not the disk that was confirmed") {
+		t.Fatalf("got %v", err)
 	}
-	index := func(want string) int {
-		for i, c := range calls {
-			if c == want {
-				return i
-			}
-		}
-		t.Fatalf("missing %q in:\n%s", want, strings.Join(calls, "\n"))
-		return -1
+	if len(r.calls) != 0 {
+		t.Fatalf("ran %v after the root step failed", r.calls)
 	}
-	zap := index("sudo sgdisk --zap-all /dev/nvme1n1")
-	for _, want := range []string{
-		"sudo wipefs --all -- /dev/nvme1n1p1",
-		"sudo wipefs --all -- /dev/nvme1n1p2",
-		"sudo wipefs --all -- /dev/nvme1n1",
-	} {
-		if index(want) > zap {
-			t.Fatalf("%q ran after the table was zapped", want)
-		}
+}
+
+func TestProvisionNeedsTheDiskIdentity(t *testing.T) {
+	p := plan()
+	p.TargetDisk.DevNum, p.TargetDisk.DiskSeq = "", 0
+	disk := &fakeDisk{}
+	if _, _, err := run(p, nil, disk); err == nil {
+		t.Fatal("plan without device number and disk sequence number was accepted")
 	}
-	for _, c := range calls {
-		if strings.Contains(c, "/dev/mapper/old") {
-			t.Fatalf("touched stacked device: %q", c)
-		}
+	if len(disk.reqs) != 0 {
+		t.Fatal("root step ran without the disk identity")
+	}
+}
+
+// The clean-up request after a failed install carries the confirmed disk and
+// only the ESP's number, size and PARTUUID, and the root step accepts it.
+func TestClearESPRequestIsAccepted(t *testing.T) {
+	p := plan()
+	req := ClearESPRequest(p)
+	if req.Op != rootdisk.OpClearESP || req.Disk != DiskOf(p.TargetDisk) || req.Partitions != nil || req.DiskGUID != "" {
+		t.Fatalf("request %+v", req)
+	}
+	want := rootdisk.Partition{Number: p.ESP.Number, Size: p.ESP.SizeBytes, PartUUID: strings.ToLower(p.ESP.PARTUUID)}
+	if req.ESP == nil || *req.ESP != want {
+		t.Fatalf("ESP %+v, want %+v", req.ESP, want)
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootdisk.ReadRequest(bytes.NewReader(data)); err != nil {
+		t.Fatalf("root step refuses the request: %v", err)
 	}
 }

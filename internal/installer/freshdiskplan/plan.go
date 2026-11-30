@@ -97,6 +97,13 @@ func Build(input Input) (diskplan.Plan, error) {
 		)
 	}
 
+	// L213: the root steps check the disk by these two before they write.
+	if observed.DevNum == "" || observed.DiskSeq == 0 {
+		return diskplan.Plan{}, fmt.Errorf(
+			"lsblk did not report the device number and disk sequence number of the target disk; nothing was changed",
+		)
+	}
+
 	diskGUID, err := uuidV4()
 	if err != nil {
 		return diskplan.Plan{}, fmt.Errorf("generate GPT disk GUID: %w", err)
@@ -160,6 +167,8 @@ func Build(input Input) (diskplan.Plan, error) {
 			WWN:         observed.WWN,
 			SizeBytes:   observed.SizeBytes,
 			GPTDiskGUID: diskGUID,
+			DevNum:      observed.DevNum,
+			DiskSeq:     observed.DiskSeq,
 		},
 		ESP: diskplan.Partition{
 			Role:      diskplan.RoleESP,

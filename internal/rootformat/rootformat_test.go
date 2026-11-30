@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/JadeOpenServices/gjallarOS/internal/blockdev"
 )
 
 // testdata/luks2-dump.txt and luks2-header.bin come from cryptsetup 2.8.6
@@ -105,7 +107,7 @@ func TestHeaderUUID(t *testing.T) {
 }
 
 func request(partition string, size uint64, key []byte) string {
-	return `{"partition":"` + partition + `","size":` + itoa(size) + `,"key":"` + base64.StdEncoding.EncodeToString(key) + `"}`
+	return `{"partition":"` + partition + `","size":` + itoa(size) + `,"diskDevNum":"259:0","diskSeq":7,"key":"` + base64.StdEncoding.EncodeToString(key) + `"}`
 }
 
 func itoa(n uint64) string {
@@ -126,7 +128,8 @@ func TestReadRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.Partition != "/dev/vda2" || req.Size != 1<<30 || string(req.Key) != "pass" {
+	if req.Partition != "/dev/vda2" || req.Size != 1<<30 || string(req.Key) != "pass" ||
+		req.DiskDevNum != "259:0" || req.DiskSeq != 7 {
 		t.Fatalf("request = %+v", req)
 	}
 
@@ -142,6 +145,11 @@ func TestReadRequest(t *testing.T) {
 		"two values":     request("/dev/vda2", 1, []byte("k")) + request("/dev/vda2", 1, []byte("k")),
 		"too big":        `{"partition":"/dev/vda2","size":1,"key":"aw==","x":"` + strings.Repeat("a", MaxRequest) + `"}`,
 		"not json":       "partition=/dev/vda2",
+		"no disk":        `{"partition":"/dev/vda2","size":1,"key":"aw=="}`,
+		"no disk seq":    `{"partition":"/dev/vda2","size":1,"diskDevNum":"259:0","key":"aw=="}`,
+		"zero disk seq":  `{"partition":"/dev/vda2","size":1,"diskDevNum":"259:0","diskSeq":0,"key":"aw=="}`,
+		"bad devnum":     `{"partition":"/dev/vda2","size":1,"diskDevNum":"/dev/vda","diskSeq":7,"key":"aw=="}`,
+		"devnum space":   `{"partition":"/dev/vda2","size":1,"diskDevNum":"259:0 ","diskSeq":7,"key":"aw=="}`,
 	}
 	for name, in := range bad {
 		if _, err := readRequest(strings.NewReader(in)); err == nil {
@@ -174,7 +182,8 @@ func TestOpenPartitionRefusesPlantedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{plain, fifo, linkToFile, linkToDev, "/dev/null", filepath.Join(dir, "missing")} {
-		if p, err := openPartition(path, 4096); err == nil {
+		req := Request{Partition: path, Size: 4096, DiskDevNum: "259:0", DiskSeq: 7}
+		if p, err := openPartition(req); err == nil {
 			p.Close()
 			t.Errorf("%s: opened as the partition", path)
 		}
@@ -190,18 +199,8 @@ func TestCryptsetupNeedsAbsolutePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := cryptsetup(partition{file: f}, []byte("k"), "close", "--", Mapping); err == nil ||
+	if err := cryptsetup(partition{blockdev.Device{File: f}}, []byte("k"), "close", "--", Mapping); err == nil ||
 		!strings.Contains(err.Error(), "not an absolute path") {
 		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestLastLineDropsControlCharacters(t *testing.T) {
-	got := lastLine("first\nDevice \x1b[31mbusy\x07\n")
-	if got != "Device [31mbusy" {
-		t.Fatalf("got %q", got)
-	}
-	if long := lastLine(strings.Repeat("a", 300)); len([]rune(long)) != 201 {
-		t.Fatalf("long line kept %d runes", len([]rune(long)))
 	}
 }

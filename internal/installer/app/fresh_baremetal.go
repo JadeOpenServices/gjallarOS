@@ -68,13 +68,11 @@ func runFreshBareMetal(
 
 	fmt.Fprintln(out, "STAGE: validating fresh installation target")
 
-	observed, err := targetdisk.Validate(
-		ctx,
-		targetdisk.Input{
-			Path:         targetPath,
-			MinSizeBytes: freshdiskplan.MinimumDiskBytes,
-		},
-	)
+	target := targetdisk.Input{
+		Path:         targetPath,
+		MinSizeBytes: freshdiskplan.MinimumDiskBytes,
+	}
+	observed, err := targetdisk.Validate(ctx, target)
 	if err != nil {
 		return freshBareMetalResult{}, fmt.Errorf(
 			"validate fresh target disk: %w",
@@ -106,6 +104,9 @@ func runFreshBareMetal(
 		out,
 		plan,
 		observed,
+		func(ctx context.Context) (targetdisk.Result, error) {
+			return targetdisk.Validate(ctx, target)
+		},
 		installconfirm.Options{
 			Unattended: false,
 		},
@@ -120,7 +121,7 @@ func runFreshBareMetal(
 
 	// From here on a failed run takes back its ESP and firmware entries
 	// (Q257); app.go disarms this once the new system can start.
-	undo.arm(plan.TargetDisk.Path, plan.ESP.PARTUUID)
+	undo.arm(plan)
 
 	if _, err := freshgpt.Provision(
 		ctx,

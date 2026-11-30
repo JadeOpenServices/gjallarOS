@@ -51,6 +51,12 @@ type Result struct {
 	Serial    string
 	WWN       string
 	SizeBytes uint64
+	// DevNum is the kernel device number as "major:minor" and DiskSeq the
+	// kernel's disk sequence number (Linux 5.15+). A disk put in later gets a
+	// new DiskSeq even when it takes the same name, so the two pin the disk
+	// that was shown, not only its name. Empty or 0 when lsblk did not say.
+	DevNum  string
+	DiskSeq uint64
 	// Transport is lsblk's TRAN (usb, nvme, sata, ...), empty when unknown.
 	Transport  string
 	Rotational bool
@@ -194,6 +200,8 @@ func validate(ctx context.Context, input Input, runner commandRunner) (Result, e
 		Serial:     serial,
 		WWN:        wwn,
 		SizeBytes:  disk.Size,
+		DevNum:     strings.TrimSpace(disk.MajMin),
+		DiskSeq:    disk.DiskSeq,
 		Transport:  strings.ToLower(strings.TrimSpace(disk.Tran)),
 		Rotational: bool(disk.Rota),
 		Removable:  bool(disk.RM),
@@ -210,7 +218,7 @@ func lsblkArgs(path string) []string {
 		// crypt mappings) as flat siblings; --tree keeps them nested.
 		"--tree",
 		"-o",
-		"PATH,TYPE,MODEL,SERIAL,WWN,SIZE,LABEL,MOUNTPOINTS,TRAN,ROTA,RM,FSTYPE,PARTLABEL,PARTTYPE",
+		"PATH,TYPE,MODEL,SERIAL,WWN,MAJ:MIN,DISK-SEQ,SIZE,LABEL,MOUNTPOINTS,TRAN,ROTA,RM,FSTYPE,PARTLABEL,PARTTYPE",
 		"--",
 		path,
 	}
@@ -226,6 +234,8 @@ type blockDevice struct {
 	Model       string        `json:"model"`
 	Serial      string        `json:"serial"`
 	WWN         string        `json:"wwn"`
+	MajMin      string        `json:"maj:min"`
+	DiskSeq     uint64        `json:"disk-seq"`
 	Size        uint64        `json:"size"`
 	Label       string        `json:"label"`
 	PartLabel   string        `json:"partlabel"`

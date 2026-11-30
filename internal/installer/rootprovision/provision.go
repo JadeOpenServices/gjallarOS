@@ -193,9 +193,11 @@ func provision(
 	// retaining this recovery-capable human credential. The root step also
 	// opens the container, on the same partition it formatted.
 	formatted, err := fmtr.Format(ctx, rootformat.Request{
-		Partition: partition,
-		Size:      part.SizeBytes,
-		Key:       secret,
+		Partition:  partition,
+		Size:       part.SizeBytes,
+		DiskDevNum: input.Plan.TargetDisk.DevNum,
+		DiskSeq:    input.Plan.TargetDisk.DiskSeq,
+		Key:        secret,
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("create and open LUKS2 root container: %w", err)

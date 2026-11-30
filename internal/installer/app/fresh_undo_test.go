@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootdisk"
 )
 
 const undoESP = "4b1e9c2a-6f3d-4e8a-9b7c-2d5f8a1e6c03"
@@ -54,10 +58,26 @@ func undoLsblk(path string) string {
 ]}`
 }
 
+// undoPlan is the disk plan of the failed run: disk, device number, disk
+// sequence number and ESP as the user confirmed them.
+func undoPlan(disk string) diskplan.Plan {
+	return diskplan.Plan{
+		TargetDisk: diskplan.Disk{
+			Path: disk, Model: "Test Disk", Serial: "TEST-0001",
+			SizeBytes: 32 << 30, DevNum: "259:0", DiskSeq: 9,
+		},
+		ESP: diskplan.Partition{Number: 1, SizeBytes: 1 << 30, PARTUUID: undoESP},
+	}
+}
+
+const undoClear = "clear-esp /dev/nvme0n1 259:0 9 34359738368 esp 1 1073741824 " + undoESP
+
+// useUndo records the sudo commands and the root disk steps of a run;
+// failOn makes the step or command with that name fail.
 func useUndo(t *testing.T, f *undoFirmware, failOn string) *[]string {
 	t.Helper()
 	var priv []string
-	prevRunner, prevPriv := bootNextRunner, privilegedCommand
+	prevRunner, prevPriv, prevStep := bootNextRunner, privilegedCommand, diskStep
 	bootNextRunner = f
 	privilegedCommand = func(_ context.Context, args ...string) ([]byte, error) {
 		priv = append(priv, strings.Join(args, " "))
@@ -66,7 +86,18 @@ func useUndo(t *testing.T, f *undoFirmware, failOn string) *[]string {
 		}
 		return nil, nil
 	}
-	t.Cleanup(func() { bootNextRunner, privilegedCommand = prevRunner, prevPriv })
+	diskStep = func(_ context.Context, req rootdisk.Request) error {
+		line := fmt.Sprintf("%s %s %s %d %d", req.Op, req.Disk.Path, req.Disk.DevNum, req.Disk.DiskSeq, req.Disk.Size)
+		if req.ESP != nil {
+			line += fmt.Sprintf(" esp %d %d %s", req.ESP.Number, req.ESP.Size, req.ESP.PartUUID)
+		}
+		priv = append(priv, line)
+		if failOn == string(req.Op) {
+			return errors.New("root step refuses the request: /proc/self/fd/3 is not the disk that was confirmed")
+		}
+		return nil
+	}
+	t.Cleanup(func() { bootNextRunner, privilegedCommand, diskStep = prevRunner, prevPriv, prevStep })
 	return &priv
 }
 
@@ -84,7 +115,7 @@ func TestFreshUndoRemovesEntryAndClearsESP(t *testing.T) {
 	f := newUndoFirmware("/dev/nvme0n1p1")
 	priv := useUndo(t, f, "")
 	u := &freshUndo{}
-	u.arm("/dev/nvme0n1", undoESP)
+	u.arm(undoPlan("/dev/nvme0n1"))
 	var out bytes.Buffer
 	u.run(context.Background(), &out)
 	if _, ok := f.entries["0003"]; ok {
@@ -93,7 +124,7 @@ func TestFreshUndoRemovesEntryAndClearsESP(t *testing.T) {
 	if _, ok := f.entries["0001"]; !ok {
 		t.Fatalf("USB entry removed: %v", f.entries)
 	}
-	if want := []string{"blkdiscard --zeroout -- /dev/nvme0n1p1"}; !reflect.DeepEqual(*priv, want) {
+	if want := []string{undoClear}; !reflect.DeepEqual(*priv, want) {
 		t.Fatalf("root calls %q, want %q", *priv, want)
 	}
 	if !strings.Contains(out.String(), "Boot0003") || !strings.Contains(out.String(), "Cleared the boot partition") {
@@ -111,9 +142,9 @@ func TestFreshUndoUnmountsFirst(t *testing.T) {
 	f.mounted = true
 	priv := useUndo(t, f, "")
 	u := &freshUndo{}
-	u.arm("/dev/nvme0n1", undoESP)
+	u.arm(undoPlan("/dev/nvme0n1"))
 	u.run(context.Background(), &bytes.Buffer{})
-	want := []string{"umount --all-targets -- /dev/nvme0n1p1", "blkdiscard --zeroout -- /dev/nvme0n1p1"}
+	want := []string{"umount --all-targets -- /dev/nvme0n1p1", undoClear}
 	if !reflect.DeepEqual(*priv, want) {
 		t.Fatalf("root calls %q, want %q", *priv, want)
 	}
@@ -124,7 +155,7 @@ func TestFreshUndoKeepsMountedESPWhenUnmountFails(t *testing.T) {
 	f.mounted = true
 	priv := useUndo(t, f, "umount")
 	u := &freshUndo{}
-	u.arm("/dev/nvme0n1", undoESP)
+	u.arm(undoPlan("/dev/nvme0n1"))
 	var out bytes.Buffer
 	u.run(context.Background(), &out)
 	if len(*priv) != 1 || !strings.Contains(out.String(), "still mounted") {
@@ -132,15 +163,32 @@ func TestFreshUndoKeepsMountedESPWhenUnmountFails(t *testing.T) {
 	}
 }
 
+// The root step checks the disk identity on the open disk (L213, swap
+// point 3). When it refuses, the run says so and nothing else happens.
+func TestFreshUndoReportsRefusedDiskStep(t *testing.T) {
+	f := newUndoFirmware("/dev/nvme0n1p1")
+	priv := useUndo(t, f, string(rootdisk.OpClearESP))
+	u := &freshUndo{}
+	u.arm(undoPlan("/dev/nvme0n1"))
+	var out bytes.Buffer
+	u.run(context.Background(), &out)
+	if want := []string{undoClear}; !reflect.DeepEqual(*priv, want) {
+		t.Fatalf("root calls %q, want %q", *priv, want)
+	}
+	if !strings.Contains(out.String(), "could not be cleared") || !strings.Contains(out.String(), "not the disk that was confirmed") || strings.Contains(out.String(), "Cleared the boot partition") {
+		t.Fatalf("output: %s", out.String())
+	}
+}
+
 func TestFreshUndoNotArmedDoesNothing(t *testing.T) {
 	f := newUndoFirmware("/dev/nvme0n1p1")
 	priv := useUndo(t, f, "")
 	var none *freshUndo
-	none.arm("/dev/nvme0n1", undoESP)
+	none.arm(undoPlan("/dev/nvme0n1"))
 	none.run(context.Background(), &bytes.Buffer{})
 	(&freshUndo{}).run(context.Background(), &bytes.Buffer{})
 	u := &freshUndo{}
-	u.arm("/dev/nvme0n1", undoESP)
+	u.arm(undoPlan("/dev/nvme0n1"))
 	u.disarm()
 	u.run(context.Background(), &bytes.Buffer{})
 	if len(f.calls) != 0 || len(*priv) != 0 {
@@ -159,7 +207,7 @@ func TestFreshUndoRefusesUnexpectedDevice(t *testing.T) {
 		f := newUndoFirmware(c.path)
 		priv := useUndo(t, f, "")
 		u := &freshUndo{}
-		u.arm(c.disk, undoESP)
+		u.arm(undoPlan(c.disk))
 		var out bytes.Buffer
 		u.run(context.Background(), &out)
 		if len(*priv) != 0 {
@@ -176,7 +224,7 @@ func TestFreshUndoWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	arm := strings.Index(string(bare), "undo.arm(plan.TargetDisk.Path, plan.ESP.PARTUUID)")
+	arm := strings.Index(string(bare), "undo.arm(plan)")
 	prov := strings.Index(string(bare), "freshgpt.Provision(")
 	if arm < 0 || prov < 0 || arm > prov {
 		t.Fatalf("undo must be armed before the partition table is written (arm %d, provision %d)", arm, prov)

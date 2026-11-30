@@ -52,6 +52,8 @@ func MissingFATMask(options string) string {
 	return ""
 }
 
+var devNumPattern = regexp.MustCompile(`^[0-9]{1,10}:[0-9]{1,10}$`)
+
 var guidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Plan is the canonical description of one intended gjallarOS installation.
@@ -79,6 +81,11 @@ type Disk struct {
 	WWN         string `json:"wwn,omitempty"`
 	SizeBytes   uint64 `json:"size_bytes"`
 	GPTDiskGUID string `json:"gpt_disk_guid"`
+	// DevNum ("major:minor") and DiskSeq pin the disk the user confirmed
+	// (L213). A fresh install needs both; plans of an existing install
+	// leave them out.
+	DevNum  string `json:"devnum,omitempty"`
+	DiskSeq uint64 `json:"diskseq,omitempty"`
 }
 
 // Partition describes one partition in the intended GPT layout.
@@ -236,6 +243,13 @@ func validateDisk(d Disk) error {
 
 	if !guidPattern.MatchString(d.GPTDiskGUID) {
 		return fmt.Errorf("invalid GPT disk GUID %q", d.GPTDiskGUID)
+	}
+
+	if (d.DevNum == "") != (d.DiskSeq == 0) {
+		return fmt.Errorf("target disk needs both its device number and disk sequence number, or neither")
+	}
+	if d.DevNum != "" && !devNumPattern.MatchString(d.DevNum) {
+		return fmt.Errorf("invalid target disk device number %q", d.DevNum)
 	}
 
 	return nil

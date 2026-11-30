@@ -11,6 +11,11 @@
 // before the key dump, the dump must name the same UUID, and the new
 // mapping must sit on the same major:minor.
 //
+// The partition must sit on the disk the user confirmed: the request names
+// that disk's major:minor and disk sequence number from the plan, and the
+// open partition must report both (L213). A disk swapped after the plan
+// has a new disk sequence number even if it took the same name.
+//
 // The volume key never leaves this process: only the key check, a one-way
 // HMAC of it, goes out. The passphrase comes on stdin and goes to cryptsetup
 // on stdin, never on a command line or in a file.
@@ -34,6 +39,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/JadeOpenServices/gjallarOS/internal/blockdev"
 	"github.com/JadeOpenServices/gjallarOS/internal/capped"
 )
 
@@ -63,11 +69,8 @@ var Cryptsetup = "/run/current-system/sw/bin/cryptsetup"
 // libcryptsetup read variables such as DM_DEV_DIR.
 var toolEnv = []string{"PATH=/run/current-system/sw/bin", "LC_ALL=C"}
 
-// The kernel's views of block devices and of device mapper names.
-const (
-	sysDevBlock = "/sys/dev/block"
-	devMapper   = "/dev/mapper"
-)
+// devMapper is where device mapper names show.
+const devMapper = "/dev/mapper"
 
 // Request is the one request the step takes.
 type Request struct {
@@ -75,6 +78,10 @@ type Request struct {
 	Partition string `json:"partition"`
 	// Size is the partition size in bytes from the disk plan.
 	Size uint64 `json:"size"`
+	// DiskDevNum and DiskSeq name the planned disk the partition is on:
+	// its "major:minor" and its disk sequence number.
+	DiskDevNum string `json:"diskDevNum"`
+	DiskSeq    uint64 `json:"diskSeq"`
 	// Key is the passphrase for the first key slot, exactly these bytes.
 	Key []byte `json:"key"`
 }
@@ -86,6 +93,7 @@ type Result struct {
 }
 
 var (
+	devNumPattern   = regexp.MustCompile(`^[0-9]{1,10}:[0-9]{1,10}$`)
 	uuidPattern     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	keyCheckPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
@@ -110,7 +118,7 @@ func Run(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	part, err := openPartition(req.Partition, req.Size)
+	part, err := openPartition(req)
 	if err != nil {
 		return err
 	}
@@ -147,6 +155,9 @@ func readRequest(in io.Reader) (Request, error) {
 	if req.Size == 0 {
 		return req, errors.New("the request has no partition size")
 	}
+	if !devNumPattern.MatchString(req.DiskDevNum) || req.DiskSeq == 0 {
+		return req, errors.New("the request does not name the planned disk")
+	}
 	if len(req.Key) == 0 || len(req.Key) > maxKey {
 		return req, fmt.Errorf("the passphrase must be 1 to %d bytes", maxKey)
 	}
@@ -154,84 +165,35 @@ func readRequest(in io.Reader) (Request, error) {
 }
 
 // partition is the root partition, opened once.
-type partition struct {
-	file *os.File
-	rdev uint64
-}
+type partition struct{ blockdev.Device }
 
-func (p partition) Close() error { return p.file.Close() }
-
-// devName is the partition's major:minor as the kernel writes it.
-func (p partition) devName() string {
-	return fmt.Sprintf("%d:%d", unix.Major(p.rdev), unix.Minor(p.rdev))
-}
-
-// openPartition opens path without following a link and checks that it is
-// a partition of the planned size that nothing uses: no holder (a mapping,
-// RAID or LVM on it) and no mount.
-func openPartition(path string, size uint64) (partition, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+// openPartition opens the partition without following a link and checks
+// that it is a partition of the planned size on the planned disk that
+// nothing uses: no holder (a mapping, RAID or LVM on it) and no mount.
+func openPartition(req Request) (partition, error) {
+	dev, err := blockdev.Open(req.Partition, unix.O_RDONLY)
 	if err != nil {
-		return partition{}, fmt.Errorf("open %s: %w", path, err)
-	}
-	p := partition{file: os.NewFile(uintptr(fd), path)}
-	fail := func(err error) (partition, error) {
-		p.file.Close()
 		return partition{}, err
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return fail(fmt.Errorf("check %s: %w", path, err))
+	fail := func(err error) (partition, error) {
+		dev.Close()
+		return partition{}, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFBLK {
-		return fail(fmt.Errorf("%s is not a disk", path))
+	if dev.Size != req.Size {
+		return fail(fmt.Errorf("%s has %d bytes, the plan says %d", req.Partition, dev.Size, req.Size))
 	}
-	p.rdev = st.Rdev
-	// The end of a block device is its size, as BLKGETSIZE64 gives it.
-	end, err := unix.Seek(fd, 0, io.SeekEnd)
-	if err != nil {
-		return fail(fmt.Errorf("read the size of %s: %w", path, err))
-	}
-	if got := uint64(end); got != size {
-		return fail(fmt.Errorf("%s has %d bytes, the plan says %d", path, end, size))
-	}
-	sys := filepath.Join(sysDevBlock, p.devName())
-	if _, err := os.Stat(filepath.Join(sys, "partition")); err != nil {
-		return fail(fmt.Errorf("%s is not a partition", path))
-	}
-	holders, err := os.ReadDir(filepath.Join(sys, "holders"))
-	if err != nil {
-		return fail(fmt.Errorf("check what uses %s: %w", path, err))
-	}
-	if len(holders) != 0 {
-		return fail(fmt.Errorf("%s is in use by %s", path, holders[0].Name()))
-	}
-	if mounted, err := isMounted(p.devName()); err != nil {
+	if err := dev.CheckOnDisk(req.DiskDevNum, req.DiskSeq); err != nil {
 		return fail(err)
-	} else if mounted {
-		return fail(fmt.Errorf("%s is mounted", path))
+	}
+	if err := dev.CheckUnused(); err != nil {
+		return fail(err)
 	}
 	if _, err := os.Lstat(filepath.Join(devMapper, Mapping)); err == nil {
 		return fail(fmt.Errorf("%s is already open", Mapping))
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fail(err)
 	}
-	return p, nil
-}
-
-// isMounted reports whether a mount in this namespace comes from dev.
-func isMounted(dev string) (bool, error) {
-	data, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false, fmt.Errorf("read the mounts: %w", err)
-	}
-	for line := range strings.Lines(string(data)) {
-		fields := strings.Fields(line)
-		if len(fields) > 2 && fields[2] == dev {
-			return true, nil
-		}
-	}
-	return false, nil
+	return partition{dev}, nil
 }
 
 func formatAndOpen(part partition, key []byte) (Result, error) {
@@ -241,7 +203,7 @@ func formatAndOpen(part partition, key []byte) (Result, error) {
 		return Result{}, fmt.Errorf("create the encrypted root: %w", err)
 	}
 
-	uuid, err := HeaderUUID(part.file)
+	uuid, err := HeaderUUID(part.File)
 	if err != nil {
 		return Result{}, err
 	}
@@ -289,7 +251,7 @@ func command(part partition, key []byte, args ...string) (*exec.Cmd, *capped.Wri
 	}
 	cmd := exec.Command(Cryptsetup, args...)
 	cmd.Env = toolEnv
-	cmd.ExtraFiles = []*os.File{part.file}
+	cmd.ExtraFiles = []*os.File{part.File}
 	stderr := &capped.Writer{Max: maxStderr}
 	cmd.Stdin = bytes.NewReader(key)
 	cmd.Stderr = stderr
@@ -300,7 +262,7 @@ func finish(err error, stderr *capped.Writer, step string) error {
 	if err == nil {
 		return nil
 	}
-	if text := lastLine(stderr.String()); text != "" {
+	if text := blockdev.LastLine(stderr.String()); text != "" {
 		return fmt.Errorf("cryptsetup %s: %s", step, text)
 	}
 	return fmt.Errorf("cryptsetup %s: %w", step, err)
@@ -353,7 +315,7 @@ func checkMapping(part partition) error {
 	if err := unix.Stat(filepath.Join(devMapper, Mapping), &st); err != nil {
 		return fmt.Errorf("find the open %s: %w", Mapping, err)
 	}
-	sys := filepath.Join(sysDevBlock, fmt.Sprintf("%d:%d", unix.Major(st.Rdev), unix.Minor(st.Rdev)))
+	sys := filepath.Join(blockdev.SysDevBlock, blockdev.DevName(st.Rdev))
 	name, err := os.ReadFile(filepath.Join(sys, "dm", "name"))
 	if err != nil || strings.TrimSpace(string(name)) != Mapping {
 		return fmt.Errorf("%s/%s is not the mapping cryptsetup just made", devMapper, Mapping)
@@ -369,7 +331,7 @@ func checkMapping(part partition) error {
 	if err != nil {
 		return fmt.Errorf("check what %s sits on: %w", Mapping, err)
 	}
-	if strings.TrimSpace(string(dev)) != part.devName() {
+	if strings.TrimSpace(string(dev)) != part.DevName() {
 		return fmt.Errorf("%s sits on another device than the partition", Mapping)
 	}
 	return nil
@@ -472,21 +434,4 @@ func KeyCheck(volumeKey []byte, volume, uuid string) string {
 	mac := hmac.New(sha256.New, volumeKey)
 	mac.Write([]byte("cryptsetup:" + volume + ":" + uuid))
 	return hex.EncodeToString(mac.Sum(nil))
-}
-
-// lastLine is the last line of a tool's errors, printable characters only,
-// at most 200 of them.
-func lastLine(stderr string) string {
-	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	var b strings.Builder
-	for _, r := range lines[len(lines)-1] {
-		if r >= 0x20 && r != 0x7f && r < 0x80 {
-			b.WriteRune(r)
-		}
-	}
-	text := strings.TrimSpace(b.String())
-	if len(text) > 200 {
-		text = text[:200] + "…"
-	}
-	return text
 }
