@@ -1042,10 +1042,18 @@ when you click the shield again (`gjallarctl vpn resume`). While paused, the
 network sees where apps connect. `gjallarctl vpn status` shows the block or
 the pause.
 
-LAN access stays on while an exit node is active so captive portals and
-printers keep working. DNS then goes to the exit node, so a home router's
-filtering also applies away from home unless the tailnet's admin console
-overrides DNS. `gjallarctl vpn status` shows the current decision.
+On an untrusted network the local network is not reachable while the exit
+node is on: everything goes through the tunnel, printers and the Wi-Fi's own
+sign-in page included. For a sign-in page, pause the VPN as above or use
+another network such as a phone hotspot. On a trusted network only private
+subnets stay outside the tunnel: IPv4 inside 10.0.0.0/8, 172.16.0.0/12 or
+192.168.0.0/16 at /16 or narrower, and IPv6 unique local addresses at /48 or
+narrower. Any other subnet the network hands out gets no bypass, so it goes
+through the tunnel whenever an exit node is on; `gjallarctl vpn status` names
+it in a warning. DNS goes to the exit node, so
+a home router's filtering also applies away from home unless the tailnet's
+admin console overrides DNS. `gjallarctl vpn status` shows the current
+decision.
 
 <details>
 <summary><b>Change trust at runtime</b></summary>

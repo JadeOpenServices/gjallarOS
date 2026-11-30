@@ -306,7 +306,7 @@ func Decide(ctx context.Context, p Policy, net *Network, tn Tailnet, pr Prober) 
 	case router != nil && p.RouterHome:
 		v.Trust = TrustHome
 		v.Reason = "tailnet router " + router.HostName + " is on this LAN"
-		v.Bypass = strs(net.Subnets)
+		v.Bypass = v.lanBypass(net.Subnets)
 		return v, nil
 
 	case router != nil && p.SiteRouterTrust:
@@ -316,14 +316,14 @@ func Decide(ctx context.Context, p Policy, net *Network, tn Tailnet, pr Prober) 
 		}
 		v.Trust = TrustSite
 		v.Reason = "tailnet router " + router.HostName + " is on this LAN and reaches every required target"
-		v.Bypass = strs(net.Subnets)
+		v.Bypass = v.lanBypass(net.Subnets)
 		return v, nil
 	}
 
 	if wifiTrusted {
 		v.Trust = TrustTrustedWifi
 		v.Reason = fmt.Sprintf("trusted Wi-Fi %q (%s)", net.SSID, net.KeyMgmt)
-		v.Bypass = strs(net.Subnets)
+		v.Bypass = v.lanBypass(net.Subnets)
 		if node := p.WifiExitNodes[net.SSID]; node != "" {
 			v.Reason += ", internet through an exit node"
 			v.ExitNode, v.ExitNodeError = pickExitNode(node, tn, home, v.ManageExitNode)
@@ -496,6 +496,67 @@ func unreachable(ctx context.Context, targets []string, pr Prober) string {
 		}
 	}
 	return ""
+}
+
+// lanRanges are the local subnets a trusted network may keep outside the
+// tunnel: private IPv4 ranges and IPv6 unique local addresses. Tailscale's
+// own IPv6 range is never one of them.
+var (
+	lanRanges = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+	tailscaleULA = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+// Narrowest accepted width of a local subnet. A wider one would take more
+// than one network's worth of addresses past the tunnel.
+const (
+	lanMinBits4 = 16
+	lanMinBits6 = 48
+)
+
+// isLANPrefix reports whether p may skip the tunnel on a trusted network.
+// The network itself hands out the subnets, so a public or very wide one
+// stays in the tunnel: otherwise the network would decide which internet
+// addresses skip it.
+func isLANPrefix(p netip.Prefix) bool {
+	p = p.Masked()
+	if !p.IsValid() || p.Overlaps(tailscaleULA) {
+		return false
+	}
+	minBits := lanMinBits4
+	if p.Addr().Is6() {
+		minBits = lanMinBits6
+	}
+	if p.Bits() < minBits {
+		return false
+	}
+	for _, r := range lanRanges {
+		if r.Bits() <= p.Bits() && r.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+// lanBypass returns the subnets of a trusted network that skip the tunnel
+// and warns about the ones that do not.
+func (v *Verdict) lanBypass(subnets []netip.Prefix) []string {
+	var keep []netip.Prefix
+	for _, s := range subnets {
+		if isLANPrefix(s) {
+			keep = append(keep, s)
+			continue
+		}
+		v.Warnings = append(v.Warnings, fmt.Sprintf(
+			"local subnet %s gets no VPN bypass: only private ranges of /%d or narrower (IPv6: unique local, /%d or narrower) do",
+			s.Masked(), lanMinBits4, lanMinBits6,
+		))
+	}
+	return strs(keep)
 }
 
 func overlapping(home, local []netip.Prefix) []netip.Prefix {
