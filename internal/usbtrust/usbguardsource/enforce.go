@@ -64,7 +64,7 @@ func (s LiveSource) Apply(ctx context.Context, policy []usbtrust.Decision) error
 func (s LiveSource) runtimeDevices(ctx context.Context) (map[string]Observation, error) {
 	output, err := s.Runner.Output(ctx, s.Binary, "list-devices")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list USBGuard devices: %w: %w", usbtrust.ErrListUnreadable, err)
 	}
 	live, err := ParseLines(string(output))
 	if err != nil {

@@ -960,6 +960,12 @@ never expire. Without a built-in USB keyboard, the keyboard and mouse used last
 never expire either. `gjallarctl settings` turns it on or shortens it at once;
 turning it off (`0`) or lengthening it waits out the security delay.
 
+With enforcement on, USB devices you approved stay connected when USBGuard is
+slow to answer, for example while the system disk stalls. New devices stay
+blocked meanwhile. Removing an approval and expiry wait until USBGuard answers
+again. If USBGuard restarts, or the signed trust data fails its check, every
+USB device is blocked until the broker has checked again.
+
 With enforcement on, approving a USB device does not open its storage. Every
 stick, memory card, disc and disk, a disk in a dock or enclosure included,
 stays closed until you open it from its notice. A disk in a dock is named by

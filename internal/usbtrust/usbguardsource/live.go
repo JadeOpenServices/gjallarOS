@@ -78,7 +78,8 @@ func (s LiveSource) Observed(
 	)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"list USBGuard devices: %w",
+			"list USBGuard devices: %w: %w",
+			usbtrust.ErrListUnreadable,
 			err,
 		)
 	}

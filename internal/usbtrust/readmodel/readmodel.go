@@ -27,6 +27,12 @@ type ObservationSource interface {
 	Observed(context.Context) ([]usbtrust.ObservedDevice, error)
 }
 
+// InstanceSource names the running USBGuard daemon. The name changes with
+// every restart, and runtime IDs are only stable while it stays the same.
+type InstanceSource interface {
+	Instance(context.Context) (string, error)
+}
+
 // TrustSource returns verified authoritative machine-local trust state.
 //
 // A nil document with nil error means this machine has not enrolled USB
@@ -51,6 +57,9 @@ type Reader struct {
 	Resolved     ResolvedSource
 	Observations ObservationSource
 	Trust        TrustSource
+	// Instance is optional. Without it a failed device list read cannot be
+	// told apart from a USBGuard restart, so it fails closed.
+	Instance InstanceSource
 	// Devices and RootHubs are optional. With both, parts ODDC lists with a
 	// usbPort are judged by their root port.
 	Devices  DevicesSource
