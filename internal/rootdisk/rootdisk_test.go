@@ -142,6 +142,103 @@ func TestOpenDiskRefusesPlantedFiles(t *testing.T) {
 	}
 }
 
+func goodFAT() Request {
+	return Request{Op: OpFormatFAT, Disk: goodDisk(), FAT: &FAT{
+		Partition: Partition{Number: 1, Size: 1024 * mib, PartUUID: espUUID},
+		Label:     "EFI",
+		Mount:     "boot",
+	}}
+}
+
+func TestReadFormatFATRequest(t *testing.T) {
+	for _, label := range []string{"EFI", "GJALLAR-REC", ""} {
+		req := goodFAT()
+		req.FAT.Label = label
+		if _, err := ReadRequest(encode(t, req)); err != nil {
+			t.Fatalf("good format-fat request with label %q: %v", label, err)
+		}
+	}
+	bad := map[string]func(*Request){
+		"no fat":             func(r *Request) { r.FAT = nil },
+		"with esp":           func(r *Request) { r.ESP = &r.FAT.Partition },
+		"with partitions":    func(r *Request) { r.Partitions = goodPartition().Partitions },
+		"with disk guid":     func(r *Request) { r.DiskGUID = diskGUID },
+		"with type":          func(r *Request) { r.FAT.Partition.TypeGUID = espType },
+		"with gpt label":     func(r *Request) { r.FAT.Partition.Label = "EFI" },
+		"no partuuid":        func(r *Request) { r.FAT.Partition.PartUUID = "" },
+		"partition zero":     func(r *Request) { r.FAT.Partition.Number = 0 },
+		"label too long":     func(r *Request) { r.FAT.Label = "GJALLAR-RECO" },
+		"lower-case label":   func(r *Request) { r.FAT.Label = "efi" },
+		"label with space":   func(r *Request) { r.FAT.Label = "MY EFI" },
+		"label as option":    func(r *Request) { r.FAT.Label = "-I" },
+		"mount outside list": func(r *Request) { r.FAT.Mount = "etc" },
+		"mount with slash":   func(r *Request) { r.FAT.Mount = "boot/efi" },
+		"mount dot-dot":      func(r *Request) { r.FAT.Mount = "../boot" },
+		"mount absolute":     func(r *Request) { r.FAT.Mount = "/mnt/boot" },
+		"no mount":           func(r *Request) { r.FAT.Mount = "" },
+	}
+	for name, change := range bad {
+		req := goodFAT()
+		change(&req)
+		if _, err := ReadRequest(encode(t, req)); err == nil {
+			t.Errorf("format-fat %s: request accepted", name)
+		}
+	}
+	part := goodPartition()
+	part.FAT = goodFAT().FAT
+	if _, err := ReadRequest(encode(t, part)); err == nil {
+		t.Errorf("partition request with a FAT field accepted")
+	}
+}
+
+// The mount folder below TargetRoot is opened without following links and
+// must be a folder only root can write to. Planted links, FIFOs, files and
+// user-owned folders are refused before anything is mounted.
+func TestMountFATRefusesPlantedFolders(t *testing.T) {
+	if unix.Geteuid() == 0 {
+		t.Skip("the user-owned cases need a normal user")
+	}
+	dir := t.TempDir()
+	old := TargetRoot
+	TargetRoot = dir
+	t.Cleanup(func() { TargetRoot = old })
+
+	if err := os.Symlink("/", filepath.Join(dir, "link-root")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "own"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(root)
+	// "new" is made by mountFAT itself and is then the user's.
+	for _, name := range []string{"link-root", "fifo", "file", "own", "new"} {
+		if err := mountFAT(root, name, "/dev/null", 0); err == nil {
+			t.Errorf("%s: mounted on", name)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "link-root")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("planted link changed: %v", err)
+	}
+
+	// TargetRoot itself as a link to a root-owned folder.
+	TargetRoot = filepath.Join(dir, "link-root")
+	if fd, err := openOwnDir(unix.AT_FDCWD, TargetRoot); err == nil {
+		unix.Close(fd)
+		t.Errorf("TargetRoot opened through a link")
+	}
+}
+
 func TestSgdiskArgs(t *testing.T) {
 	req := goodPartition()
 	got := SgdiskArgs(req.DiskGUID, req.Partitions)

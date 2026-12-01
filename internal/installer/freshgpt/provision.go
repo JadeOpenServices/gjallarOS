@@ -157,6 +157,24 @@ func DiskOf(d diskplan.Disk) rootdisk.Disk {
 
 // ClearESPRequest asks the root step to zero this run's ESP, found by its
 // number on the confirmed disk and checked by size and PARTUUID.
+// FormatFATRequest asks the root step to format a planned partition of p as
+// FAT32 and mount it on mount below the new root ("boot" or "recovery").
+func FormatFATRequest(p diskplan.Plan, part diskplan.Partition, mount string) rootdisk.Request {
+	return rootdisk.Request{
+		Op:   rootdisk.OpFormatFAT,
+		Disk: DiskOf(p.TargetDisk),
+		FAT: &rootdisk.FAT{
+			Partition: rootdisk.Partition{
+				Number:   part.Number,
+				Size:     part.SizeBytes,
+				PartUUID: strings.ToLower(part.PARTUUID),
+			},
+			Label: strings.TrimSpace(part.Filesystem.Label),
+			Mount: mount,
+		},
+	}
+}
+
 func ClearESPRequest(p diskplan.Plan) rootdisk.Request {
 	return rootdisk.Request{
 		Op:   rootdisk.OpClearESP,

@@ -1,9 +1,10 @@
 // Package mounttree prepares the fresh-install filesystem tree below /mnt.
 //
 // The encrypted root itself is created and mounted by rootprovision. This
-// package verifies that root mount, formats the ESP, optionally prepares the
-// planned recovery filesystem, mounts child filesystems deterministically, and
-// verifies every mount before returning.
+// package verifies that root mount, has the root step gjallar-root-disk format
+// and mount the ESP and the planned recovery filesystem (L213: it finds them
+// by PARTUUID in the disk it holds, not by /dev name), and verifies every
+// mount before returning.
 package mounttree
 
 import (
@@ -17,6 +18,8 @@ import (
 	"strings"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/freshgpt"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootdisk"
 )
 
 const targetRoot = "/mnt"
@@ -51,14 +54,18 @@ func (execRunner) Output(
 	return exec.CommandContext(ctx, name, args...).Output()
 }
 
+// diskStep runs one gjallar-root-disk request as root.
+type diskStep func(context.Context, rootdisk.Request) error
+
 func Prepare(ctx context.Context, input Input) (Result, error) {
-	return prepare(ctx, input, execRunner{})
+	return prepare(ctx, input, execRunner{}, freshgpt.RunDiskStep)
 }
 
 func prepare(
 	ctx context.Context,
 	input Input,
 	runner commandRunner,
+	step diskStep,
 ) (Result, error) {
 	if input.Out == nil {
 		return Result{}, fmt.Errorf("mount-tree output writer is required")
@@ -97,14 +104,8 @@ func prepare(
 		)
 	}
 
-	if err := makeFAT(ctx, runner, espDevice, input.Plan.ESP.Filesystem.Label); err != nil {
-		return Result{}, fmt.Errorf("format ESP: %w", err)
-	}
-	if err := privileged(ctx, runner, "mkdir", "-p", espMount); err != nil {
-		return Result{}, fmt.Errorf("create ESP mount point: %w", err)
-	}
-	if err := privileged(ctx, runner, "mount", "-o", diskplan.PrivateFATMasks, espDevice, espMount); err != nil {
-		return Result{}, fmt.Errorf("mount ESP: %w", err)
+	if err := step(ctx, freshgpt.FormatFATRequest(input.Plan, input.Plan.ESP, "boot")); err != nil {
+		return Result{}, fmt.Errorf("format and mount ESP: %w", err)
 	}
 
 	espMounted := true
@@ -157,27 +158,10 @@ func prepare(
 			return Result{}, fmt.Errorf("validate recovery partition: %w", err)
 		}
 
-		// FAT volume labels are limited to 11 characters.
-		recoveryLabel := strings.TrimSpace(recovery.Filesystem.Label)
-		if len(recoveryLabel) > 11 {
+		// The root step checks the label: at most 11 characters.
+		if err := step(ctx, freshgpt.FormatFATRequest(input.Plan, recovery, "recovery")); err != nil {
 			cleanupESP()
-			return Result{}, fmt.Errorf(
-				"recovery FAT filesystem label %q exceeds 11 characters",
-				recovery.Filesystem.Label,
-			)
-		}
-
-		if err := makeFAT(ctx, runner, recoveryDevice, recoveryLabel); err != nil {
-			cleanupESP()
-			return Result{}, fmt.Errorf("format recovery filesystem: %w", err)
-		}
-		if err := privileged(ctx, runner, "mkdir", "-p", recoveryMount); err != nil {
-			cleanupESP()
-			return Result{}, fmt.Errorf("create recovery mount point: %w", err)
-		}
-		if err := privileged(ctx, runner, "mount", "-o", diskplan.PrivateFATMasks, recoveryDevice, recoveryMount); err != nil {
-			cleanupESP()
-			return Result{}, fmt.Errorf("mount recovery filesystem: %w", err)
+			return Result{}, fmt.Errorf("format and mount recovery filesystem: %w", err)
 		}
 
 		if err := verifyMount(
@@ -226,23 +210,6 @@ func isFAT(fs string) bool {
 	default:
 		return false
 	}
-}
-
-func makeFAT(
-	ctx context.Context,
-	runner commandRunner,
-	device string,
-	label string,
-) error {
-	args := []string{"mkfs.vfat", "-F", "32"}
-	if label = strings.TrimSpace(label); label != "" {
-		if len(label) > 11 {
-			return fmt.Errorf("FAT filesystem label %q exceeds 11 characters", label)
-		}
-		args = append(args, "-n", label)
-	}
-	args = append(args, device)
-	return privileged(ctx, runner, args...)
 }
 
 func privileged(

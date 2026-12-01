@@ -1,6 +1,6 @@
 // Package rootdisk is the root step that writes the partition table of a
-// fresh install and, after a failed install, clears its EFI partition
-// (gjallar-root-disk, L213).
+// fresh install, formats and mounts its EFI and recovery partitions, and,
+// after a failed install, clears its EFI partition (gjallar-root-disk, L213).
 //
 // The step opens the whole disk once and checks on that open file that it
 // is the disk the user confirmed: device number, disk sequence number, size,
@@ -23,11 +23,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/blockdev"
 	"github.com/JadeOpenServices/gjallarOS/internal/capped"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
 	"golang.org/x/sys/unix"
 )
 
@@ -36,7 +38,13 @@ var (
 	Wipefs = "/run/current-system/sw/bin/wipefs"
 	Sgdisk = "/run/current-system/sw/bin/sgdisk"
 	Lsblk  = "/run/current-system/sw/bin/lsblk"
+	// Mkfsvfat formats the EFI and recovery partitions.
+	Mkfsvfat = "/run/current-system/sw/bin/mkfs.vfat"
 )
+
+// TargetRoot is where the new root is mounted. OpFormatFAT mounts only in
+// the folders FATMounts names below it. A variable for the tests.
+var TargetRoot = "/mnt"
 
 // toolEnv is the whole environment the tools start with.
 var toolEnv = []string{"PATH=/run/current-system/sw/bin", "LC_ALL=C"}
@@ -45,7 +53,11 @@ var toolEnv = []string{"PATH=/run/current-system/sw/bin", "LC_ALL=C"}
 const (
 	OpPartition = "partition"
 	OpClearESP  = "clear-esp"
+	OpFormatFAT = "format-fat"
 )
+
+// FATMounts are the folders below TargetRoot that OpFormatFAT mounts on.
+var FATMounts = []string{"boot", "recovery"}
 
 const (
 	// MaxRequest caps the request on stdin.
@@ -61,6 +73,10 @@ var (
 	devNumPattern = regexp.MustCompile(`^[0-9]{1,10}:[0-9]{1,10}$`)
 	guidPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	labelPattern  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,36}$`)
+	// fatLabelPattern is a FAT volume label: at most 11 characters, upper
+	// case, as mkfs.vfat writes it without a warning, and no leading dash
+	// that could read as an option. Empty means none.
+	fatLabelPattern = regexp.MustCompile(`^([A-Z0-9_][A-Z0-9_-]{0,10})?$`)
 	// identPattern is what a model, serial or WWN may hold: lsblk's own
 	// text, without control characters.
 	identPattern = regexp.MustCompile(`^[ -~]{0,128}$`)
@@ -75,6 +91,18 @@ type Request struct {
 	Partitions []Partition `json:"partitions,omitempty"`
 	// ESP is for OpClearESP.
 	ESP *Partition `json:"esp,omitempty"`
+	// FAT is for OpFormatFAT.
+	FAT *FAT `json:"fat,omitempty"`
+}
+
+// FAT asks for one planned partition to be formatted as FAT32 and mounted
+// on TargetRoot/Mount.
+type FAT struct {
+	// Partition names the number, size and PARTUUID only.
+	Partition Partition `json:"partition"`
+	Label     string    `json:"label"`
+	// Mount is one of FATMounts.
+	Mount string `json:"mount"`
 }
 
 // Disk is the disk the user confirmed.
@@ -120,6 +148,8 @@ func Run(in io.Reader, out io.Writer) error {
 		err = partition(disk, req)
 	case OpClearESP:
 		err = clearESP(disk, req.Disk, *req.ESP)
+	case OpFormatFAT:
+		err = formatFAT(disk, req.Disk, *req.FAT)
 	}
 	if err != nil {
 		return err
@@ -151,6 +181,9 @@ func ReadRequest(in io.Reader) (Request, error) {
 func (req Request) check() error {
 	if err := req.Disk.check(); err != nil {
 		return err
+	}
+	if req.Op != OpFormatFAT && req.FAT != nil {
+		return errors.New("only a format-fat request has a FAT field")
 	}
 	switch req.Op {
 	case OpPartition:
@@ -195,6 +228,26 @@ func (req Request) check() error {
 		if req.ESP.TypeGUID != "" || req.ESP.Label != "" {
 			return errors.New("a clear-esp request names only the ESP's number, size and PARTUUID")
 		}
+	case OpFormatFAT:
+		if req.DiskGUID != "" || len(req.Partitions) != 0 || req.ESP != nil {
+			return errors.New("a format-fat request names only the disk and the FAT partition")
+		}
+		if req.FAT == nil {
+			return errors.New("the request does not name the FAT partition")
+		}
+		f := req.FAT
+		if err := f.Partition.check(); err != nil {
+			return err
+		}
+		if f.Partition.TypeGUID != "" || f.Partition.Label != "" {
+			return errors.New("a format-fat request names only the partition's number, size and PARTUUID")
+		}
+		if !fatLabelPattern.MatchString(f.Label) {
+			return fmt.Errorf("%q is not a FAT label: at most 11 of A-Z, 0-9, _ and -, not starting with -", f.Label)
+		}
+		if !slices.Contains(FATMounts, f.Mount) {
+			return fmt.Errorf("%q is not a folder the FAT partition may be mounted on", f.Mount)
+		}
 	default:
 		return fmt.Errorf("unknown operation %q", req.Op)
 	}
@@ -233,7 +286,9 @@ func (p Partition) check() error {
 }
 
 // openDisk opens the confirmed disk, takes its lock and checks that it is
-// the disk the user confirmed and that nothing uses it.
+// the disk the user confirmed. Each operation then checks what it needs
+// unused: the whole disk for partition and clear-esp, one partition for
+// format-fat, which runs while the new root is open and mounted.
 func openDisk(want Disk) (blockdev.Device, error) {
 	d, err := blockdev.Open(want.Path, unix.O_RDWR)
 	if err != nil {
@@ -256,9 +311,11 @@ func checkDisk(d blockdev.Device, want Disk) error {
 	if err := d.CheckIdentity(want.DevNum, want.DiskSeq, want.Size); err != nil {
 		return err
 	}
-	if err := checkLsblk(d, want); err != nil {
-		return err
-	}
+	return checkLsblk(d, want)
+}
+
+// checkFree checks that nothing uses the disk or any of its partitions.
+func checkFree(d blockdev.Device) error {
 	if err := d.CheckUnused(); err != nil {
 		return err
 	}
@@ -412,6 +469,9 @@ func (p part) open(want Disk, mode int) (blockdev.Device, error) {
 
 // partition clears the old signatures and writes the planned table.
 func partition(disk blockdev.Device, req Request) error {
+	if err := checkFree(disk); err != nil {
+		return err
+	}
 	old, err := partitions(disk)
 	if err != nil {
 		return err
@@ -508,42 +568,173 @@ func checkSeqStill(d blockdev.Device, want Disk) error {
 // partition must be the planned one: its number, size and place in sysfs,
 // and its PARTUUID in the disk's own partition table.
 func clearESP(disk blockdev.Device, want Disk, esp Partition) error {
-	sector, err := disk.SectorSize()
-	if err != nil {
+	if err := checkFree(disk); err != nil {
 		return err
 	}
-	entry, err := ReadEntry(disk.File, sector, esp.Number)
-	if err != nil {
-		return err
-	}
-	if entry.PartUUID != esp.PartUUID {
-		return fmt.Errorf("partition %d of %s is not the ESP of this install", esp.Number, disk.File.Name())
-	}
-	parts, err := partitions(disk)
-	if err != nil {
-		return err
-	}
-	var p *part
-	for i := range parts {
-		if parts[i].Number == esp.Number {
-			p = &parts[i]
-		}
-	}
-	if p == nil {
-		return fmt.Errorf("the kernel does not see partition %d of %s", esp.Number, disk.File.Name())
-	}
-	if err := matchEntry(*p, entry, sector, esp.Size); err != nil {
-		return err
-	}
-	pd, err := p.open(want, unix.O_RDWR|unix.O_EXCL)
+	pd, _, err := openPlanned(disk, want, esp, unix.O_RDWR|unix.O_EXCL)
 	if err != nil {
 		return err
 	}
 	defer pd.Close()
-	if pd.Size != esp.Size {
-		return fmt.Errorf("%s has %d bytes, the plan says %d", pd.File.Name(), pd.Size, esp.Size)
-	}
 	return pd.ZeroOut(0, pd.Size)
+}
+
+// openPlanned finds a planned partition by its number, size and place in
+// sysfs and its PARTUUID in the disk's own partition table, and opens it.
+func openPlanned(disk blockdev.Device, want Disk, planned Partition, mode int) (blockdev.Device, part, error) {
+	sector, err := disk.SectorSize()
+	if err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	entry, err := ReadEntry(disk.File, sector, planned.Number)
+	if err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	if entry.PartUUID != planned.PartUUID {
+		return blockdev.Device{}, part{}, fmt.Errorf("partition %d of %s is not the one this install made", planned.Number, disk.File.Name())
+	}
+	parts, err := partitions(disk)
+	if err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	i := slices.IndexFunc(parts, func(p part) bool { return p.Number == planned.Number })
+	if i < 0 {
+		return blockdev.Device{}, part{}, fmt.Errorf("the kernel does not see partition %d of %s", planned.Number, disk.File.Name())
+	}
+	p := parts[i]
+	if err := matchEntry(p, entry, sector, planned.Size); err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	if err := p.checkUnused(); err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	pd, err := p.open(want, mode)
+	if err != nil {
+		return blockdev.Device{}, part{}, err
+	}
+	if pd.Size != planned.Size {
+		pd.Close()
+		return blockdev.Device{}, part{}, fmt.Errorf("%s has %d bytes, the plan says %d", pd.File.Name(), pd.Size, planned.Size)
+	}
+	return pd, p, nil
+}
+
+// formatFAT formats a planned partition as FAT32 and mounts it on its
+// folder below TargetRoot with diskplan.PrivateFATMasks. mkfs.vfat gets the
+// open partition as /proc/self/fd/3. The mount names the partition by its
+// kernel name; the open partition keeps that device number from being
+// given to another disk, and the mounted folder must then be on that
+// device number.
+func formatFAT(disk blockdev.Device, want Disk, f FAT) error {
+	// Not O_EXCL: mkfs.vfat opens the partition exclusively itself.
+	pd, p, err := openPlanned(disk, want, f.Partition, unix.O_RDWR)
+	if err != nil {
+		return err
+	}
+	defer pd.Close()
+	args := []string{"-F", "32"}
+	if f.Label != "" {
+		args = append(args, "-n", f.Label)
+	}
+	if _, err := tool(pd, Mkfsvfat, append(args, "/proc/self/fd/3")...); err != nil {
+		return err
+	}
+	root, err := openOwnDir(unix.AT_FDCWD, TargetRoot)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(root)
+	if err := mountFAT(root, f.Mount, "/dev/"+p.Name, pd.Rdev); err != nil {
+		return err
+	}
+	if err := checkSeqStill(disk, want); err != nil {
+		unmountAt(root, f.Mount)
+		return err
+	}
+	if err := pd.CheckOnDisk(want.DevNum, want.DiskSeq); err != nil {
+		unmountAt(root, f.Mount)
+		return err
+	}
+	return nil
+}
+
+// mountFAT makes the folder name in root and mounts source on it. Every
+// step works on open folders and never follows a link. The folder must be
+// root's, not writable by others and not a mount already. After the mount
+// the folder must be on device rdev.
+func mountFAT(root int, name, source string, rdev uint64) error {
+	var rootSt unix.Stat_t
+	if err := unix.Fstat(root, &rootSt); err != nil {
+		return fmt.Errorf("check %s: %w", TargetRoot, err)
+	}
+	if err := unix.Mkdirat(root, name, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("make %s/%s: %w", TargetRoot, name, err)
+	}
+	dir, err := openOwnDir(root, name)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	var st unix.Stat_t
+	if err := unix.Fstat(dir, &st); err != nil {
+		return fmt.Errorf("check %s/%s: %w", TargetRoot, name, err)
+	}
+	if st.Dev != rootSt.Dev {
+		return fmt.Errorf("%s/%s is a mount already", TargetRoot, name)
+	}
+	// Mounting on the open folder: nothing can put a link in its place.
+	target := fmt.Sprintf("/proc/self/fd/%d", dir)
+	if err := unix.Mount(source, target, "vfat", 0, diskplan.PrivateFATMasks); err != nil {
+		return fmt.Errorf("mount %s on %s/%s: %w", source, TargetRoot, name, err)
+	}
+	mounted, err := openOwnDir(root, name)
+	if err != nil {
+		unmountAt(root, name)
+		return err
+	}
+	defer unix.Close(mounted)
+	if err := unix.Fstat(mounted, &st); err != nil {
+		unmountAt(root, name)
+		return fmt.Errorf("check %s/%s: %w", TargetRoot, name, err)
+	}
+	if st.Dev != rdev {
+		unmountAt(root, name)
+		return fmt.Errorf("%s/%s holds device %s after the mount, not %s", TargetRoot, name, blockdev.DevName(st.Dev), blockdev.DevName(rdev))
+	}
+	return nil
+}
+
+// openOwnDir opens name in dir without following a link and checks that it
+// is a folder that belongs to root and that only root can write to.
+func openOwnDir(dir int, name string) (int, error) {
+	path := name
+	if dir != unix.AT_FDCWD {
+		path = TargetRoot + "/" + name
+	}
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open %s: %w", path, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("check %s: %w", path, err)
+	}
+	if st.Uid != 0 || st.Mode&0o022 != 0 {
+		unix.Close(fd)
+		return -1, fmt.Errorf("%s is not root's alone", path)
+	}
+	return fd, nil
+}
+
+// unmountAt undoes a mount on name in root, found through the open folder.
+func unmountAt(root int, name string) {
+	fd, err := unix.Openat(root, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(fd)
+	_ = unix.Unmount(fmt.Sprintf("/proc/self/fd/%d", fd), 0)
 }
 
 func matchEntry(p part, e Entry, sector, size uint64) error {

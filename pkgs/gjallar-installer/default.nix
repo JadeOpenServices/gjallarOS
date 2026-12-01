@@ -15,9 +15,10 @@
 # helper, which runs them as root: nothing is looked up through PATH (L114).
 # gjallar-root-format, the root step that formats, checks and opens a new
 # root container, gets cryptsetup the same way (L212). gjallar-root-disk,
-# the root step that partitions the confirmed disk and clears the boot
-# partition after a failed install, gets wipefs, sgdisk and lsblk the same
-# way (L213). The installer starts both only by its own store path.
+# the root step that partitions the confirmed disk, formats and mounts its
+# boot and recovery partitions, and clears the boot partition after a
+# failed install, gets wipefs, sgdisk, lsblk and mkfs.vfat the same way
+# (L213). The installer starts both only by its own store path.
 # nix is baked in the same way for the store export's confined unit (L62),
 # git and bash for the repository copy (L63): root's git steps and the
 # confined pack unit's script.
@@ -35,6 +36,7 @@
   cryptsetup,
   util-linux,
   gptfdisk,
+  dosfstools,
   nix,
   git,
   bash,
@@ -79,6 +81,7 @@ gjallarctl.overrideAttrs (old: {
       "-X github.com/JadeOpenServices/gjallarOS/internal/rootdisk.Wipefs=${lib.getExe' util-linux "wipefs"}"
       "-X github.com/JadeOpenServices/gjallarOS/internal/rootdisk.Sgdisk=${lib.getExe' gptfdisk "sgdisk"}"
       "-X github.com/JadeOpenServices/gjallarOS/internal/rootdisk.Lsblk=${lib.getExe' util-linux "lsblk"}"
+      "-X github.com/JadeOpenServices/gjallarOS/internal/rootdisk.Mkfsvfat=${lib.getExe' dosfstools "mkfs.vfat"}"
       "-X github.com/JadeOpenServices/gjallarOS/internal/installer/roothelper.Disk=${placeholder "out"}/bin/gjallar-root-disk"
     ]
     ++ lib.optional (

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootdisk"
 )
 
 const (
@@ -37,6 +38,22 @@ func (f *fakeRunner) Run(
 	call := append([]string{name}, args...)
 	f.calls = append(f.calls, call)
 	return f.errors[key(name, args...)]
+}
+
+// step stands in for gjallar-root-disk and records the request as a call.
+func (f *fakeRunner) step(_ context.Context, req rootdisk.Request) error {
+	call := []string{"root-disk", req.Op, req.Disk.Path}
+	if req.FAT != nil {
+		call = append(call,
+			fmt.Sprint(req.FAT.Partition.Number),
+			fmt.Sprint(req.FAT.Partition.Size),
+			req.FAT.Partition.PartUUID,
+			req.FAT.Label,
+			req.FAT.Mount,
+		)
+	}
+	f.calls = append(f.calls, call)
+	return f.errors[key(call[0], call[1:]...)]
 }
 
 func (f *fakeRunner) Output(
@@ -240,6 +257,7 @@ func TestPrepareESPAndRecoveryMountTree(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -258,16 +276,39 @@ func TestPrepareESPAndRecoveryMountTree(t *testing.T) {
 	joined := calls(r.calls)
 
 	for _, required := range []string{
-		"sudo mkfs.vfat -F 32 -n EFI /dev/nvme1n1p1",
-		"sudo mkdir -p /mnt/boot",
-		"sudo mount -o fmask=0077,dmask=0077 /dev/nvme1n1p1 /mnt/boot",
-		"sudo mkfs.vfat -F 32 -n GJALLAR-REC /dev/nvme1n1p3",
-		"sudo mkdir -p /mnt/recovery",
-		"sudo mount -o fmask=0077,dmask=0077 /dev/nvme1n1p3 /mnt/recovery",
+		"root-disk format-fat /dev/nvme1n1 1 1073741824 " + espUUID + " EFI boot",
+		"root-disk format-fat /dev/nvme1n1 3 12884901888 " + recoveryUUID + " GJALLAR-REC recovery",
 	} {
 		if !strings.Contains(joined, required) {
-			t.Fatalf("missing command %q:\n%s", required, joined)
+			t.Fatalf("missing root step %q:\n%s", required, joined)
 		}
+	}
+	// L213: no step finds the partitions by their /dev name as root.
+	for _, forbidden := range []string{"sudo mkfs", "sudo mkdir", "sudo mount"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("path-based root command %q:\n%s", forbidden, joined)
+		}
+	}
+}
+
+// A refused root step stops the stage, and a refused recovery step
+// unmounts the ESP again.
+func TestRefusedRootStepStopsStage(t *testing.T) {
+	r := runner(true)
+	refused := []string{"root-disk", "format-fat", "/dev/nvme1n1", "3", "12884901888", recoveryUUID, "GJALLAR-REC", "recovery"}
+	r.errors[key(refused[0], refused[1:]...)] = fmt.Errorf("refused")
+	var out bytes.Buffer
+	_, err := prepare(
+		context.Background(),
+		Input{Plan: plan(true), Out: &out},
+		r,
+		r.step,
+	)
+	if err == nil || !strings.Contains(err.Error(), "format and mount recovery filesystem") {
+		t.Fatalf("refused root step accepted: %v", err)
+	}
+	if !strings.Contains(calls(r.calls), "sudo umount /mnt/boot") {
+		t.Fatalf("ESP not unmounted after the refused step:\n%s", calls(r.calls))
 	}
 }
 
@@ -280,6 +321,7 @@ func TestPrepareWithoutRecovery(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -310,13 +352,14 @@ func TestRequiresExistingEncryptedRootMount(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 
 	if err == nil || !strings.Contains(err.Error(), "source mismatch") {
 		t.Fatalf("wrong root mount accepted: %v", err)
 	}
 
-	if strings.Contains(calls(r.calls), "mkfs.vfat") {
+	if strings.Contains(calls(r.calls), "format-fat") {
 		t.Fatalf("format ran before root verification:\n%s", calls(r.calls))
 	}
 }
@@ -349,12 +392,13 @@ func TestExistingESPSignatureRejectedBeforeFormat(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 
 	if err == nil || !strings.Contains(err.Error(), "already contains") {
 		t.Fatalf("existing ESP signature accepted: %v", err)
 	}
-	if strings.Contains(calls(r.calls), "mkfs.vfat") {
+	if strings.Contains(calls(r.calls), "format-fat") {
 		t.Fatalf("format unexpectedly ran:\n%s", calls(r.calls))
 	}
 }
@@ -376,6 +420,7 @@ func TestMountVerificationFailureStopsStage(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 
 	if err == nil || !strings.Contains(err.Error(), "source mismatch") {
@@ -426,6 +471,7 @@ func TestFATMountWithoutMasksStopsStage(t *testing.T) {
 				context.Background(),
 				Input{Plan: plan(true), Out: &out},
 				r,
+				r.step,
 			)
 			if err == nil || !strings.Contains(err.Error(), "without "+tc.missing) {
 				t.Fatalf("mount without %s accepted: %v", tc.missing, err)
@@ -449,6 +495,7 @@ func TestMountLayoutDoesNotTouchJODSOrRootCrypto(t *testing.T) {
 		context.Background(),
 		Input{Plan: p, Out: &out},
 		r,
+		r.step,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +518,7 @@ func TestMountLayoutDoesNotTouchJODSOrRootCrypto(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(joined, "mkfs.vfat -F 32 -n GJALLAR-REC") {
+	if !strings.Contains(joined, "GJALLAR-REC recovery") {
 		t.Fatalf("expected recovery compatibility filesystem label:\n%s", joined)
 	}
 }
