@@ -3,6 +3,7 @@ package baremetalinstall
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ type fakeRunner struct {
 	calls   [][]string
 	outputs map[string][]byte
 	errors  map[string]error
+	stderr  map[string]string
 	onRun   func()
 }
 
@@ -26,7 +28,7 @@ func (f *fakeRunner) Run(
 	ctx context.Context,
 	_ io.Reader,
 	_ io.Writer,
-	_ io.Writer,
+	stderr io.Writer,
 	name string,
 	args ...string,
 ) error {
@@ -39,6 +41,9 @@ func (f *fakeRunner) Run(
 
 	if f.onRun != nil {
 		f.onRun()
+	}
+	if text, ok := f.stderr[commandKey(name, args...)]; ok {
+		io.WriteString(stderr, text)
 	}
 
 	return f.errors[commandKey(name, args...)]
@@ -118,8 +123,8 @@ func mountedRunner() *fakeRunner {
 				"--mountpoint",
 				"/mnt/boot",
 			): []byte("/mnt/boot\n"),
-			commandKey("swapon", "--show=NAME", "--noheadings"):             nil,
-			commandKey("findmnt", "-nro", "FSTYPE", "--mountpoint", "/mnt"): []byte("btrfs\n"),
+			commandKey("swapon", "--show=NAME", "--noheadings"):                   nil,
+			commandKey("findmnt", "-nbro", "FSTYPE,SIZE", "--mountpoint", "/mnt"): []byte("btrfs 255013683200\n"),
 		},
 		errors: map[string]error{},
 	}
@@ -257,6 +262,10 @@ func TestInstallRequiresRootAndBootMounts(t *testing.T) {
 
 			if err == nil || !strings.Contains(err.Error(), "not mounted") {
 				t.Fatalf("unmounted target accepted: %v", err)
+			}
+			var step *NixOSInstallError
+			if errors.As(err, &step) {
+				t.Fatalf("a target check failure may not be offered again: %v", err)
 			}
 			if strings.Contains(callsText(r.calls), "nixos-install") {
 				t.Fatalf(
@@ -427,6 +436,10 @@ func TestFailureDoesNotReportOSInstalled(t *testing.T) {
 	if err == nil {
 		t.Fatal("failed nixos-install reported success")
 	}
+	var step *NixOSInstallError
+	if !errors.As(err, &step) {
+		t.Fatalf("nixos-install failure is not a NixOSInstallError: %v", err)
+	}
 	if strings.Contains(out.String(), "STAGE: os-installed") {
 		t.Fatalf(
 			"failed installation reported os-installed:\n%s",
@@ -500,6 +513,21 @@ func TestInstallUsesTemporaryEncryptedTargetSwap(t *testing.T) {
 	last := strings.Join(r.calls[len(r.calls)-1], " ")
 	if last != "sudo rm -f -- /mnt/.gjallar-install.swap" {
 		t.Fatalf("swapfile left on target, last call %q", last)
+	}
+}
+
+// Q227: a disk near the 40 GiB minimum leaves a root below 48 GiB, which
+// gets the 4 GiB swap file so the system and the first update still fit.
+func TestInstallUsesSmallerSwapOnSmallRoot(t *testing.T) {
+	createInstalledProfile(t)
+	r := mountedRunner()
+	r.outputs[commandKey("findmnt", "-nbro", "FSTYPE,SIZE", "--mountpoint", "/mnt")] = []byte("btrfs 28991029248\n")
+	var out bytes.Buffer
+	if _, err := install(context.Background(), Input{Repo: testRepo(t), Hostname: "gjallarOS", Out: &out}, r); err != nil {
+		t.Fatal(err)
+	}
+	if callIndex(r.calls, "sudo btrfs filesystem mkswapfile --size 4g /mnt/.gjallar-install.swap") < 0 {
+		t.Fatalf("small root must get the 4 GiB swap file:\n%s", callsText(r.calls))
 	}
 }
 
@@ -592,5 +620,25 @@ func TestInstallSwapCleanupRunsAfterCancel(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("cleanup after cancel missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// A guided move's local cache comes before the release cache, so nix asks it
+// first (wiki 1133 step 12).
+func TestInstallPutsSubstituteFirst(t *testing.T) {
+	createInstalledProfile(t)
+	r := mountedRunner()
+	var out bytes.Buffer
+	sub := []string{"--option", "extra-substituters", "file:///mnt/gjallar-move-cache?priority=10"}
+	if _, err := install(context.Background(), Input{Repo: testRepo(t), Hostname: "gjallarOS", Out: &out, Substitute: sub}, r); err != nil {
+		t.Fatal(err)
+	}
+	i := callIndex(r.calls, "sudo nixos-install")
+	if i < 0 {
+		t.Fatalf("no nixos-install:\n%s", callsText(r.calls))
+	}
+	call := strings.Join(r.calls[i], " ")
+	if !strings.Contains(call, strings.Join(sub, " ")) {
+		t.Fatalf("substitute options missing: %s", call)
 	}
 }

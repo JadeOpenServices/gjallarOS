@@ -23,6 +23,57 @@ const (
 	rootMappingName = "cryptroot"
 )
 
+// RootBytes is the size of the root partition Build lays out on a disk of
+// diskBytes, or 0 when the disk is smaller than the fixed partitions.
+func RootBytes(diskBytes uint64, recovery bool) uint64 {
+	fixed := 2*AlignmentBytes + ESPBytes
+	if recovery {
+		fixed += RecoveryBytes
+	}
+	if diskBytes <= fixed {
+		return 0
+	}
+	return alignDown(diskBytes-fixed, AlignmentBytes)
+}
+
+// MinimumDiskBytes is the smallest disk a fresh install takes (Q227): the
+// ESP, the system, the install swap file, and room for local builds and the
+// first update. It is checked before anything is erased, for a chosen disk
+// and for --target-disk alike.
+const MinimumDiskBytes uint64 = 40 << 30
+
+// MinimumRecoveryDiskBytes is the smallest disk that gets the recovery
+// partition (Plane 415, Q259): the partition comes on top of the minimum,
+// so the root keeps the room a minimum install has. A 40 GiB disk with the
+// partition left a 27 GiB root, and nixos-install ran out of space on it.
+const MinimumRecoveryDiskBytes = MinimumDiskBytes + RecoveryBytes
+
+// RecoveryFits tells whether a disk of diskBytes takes the recovery
+// partition and still leaves the root a minimum install has.
+func RecoveryFits(diskBytes uint64) bool {
+	return RootBytes(diskBytes, true) >= RootBytes(MinimumDiskBytes, false)
+}
+
+// Installation swap: live media have no swap, and nixos-install was
+// OOM-killed evaluating the configuration on a 12 GiB machine, so a fresh
+// install puts a temporary swap file on the new root. A root below
+// SmallSwapRoot (a disk near the 40 GiB minimum, Q227) gets the smaller
+// file, so the system and the first update still fit.
+const (
+	InstallSwapBytes      uint64 = 8 << 30
+	InstallSwapSmallBytes uint64 = 4 << 30
+	SmallSwapRoot         uint64 = 48 << 30
+)
+
+// InstallSwap is the size of the temporary swap file for a root file
+// system of rootBytes.
+func InstallSwap(rootBytes uint64) uint64 {
+	if rootBytes < SmallSwapRoot {
+		return InstallSwapSmallBytes
+	}
+	return InstallSwapBytes
+}
+
 type Input struct {
 	Observed       targetdisk.Result
 	EnableRecovery bool
@@ -43,6 +94,13 @@ func Build(input Input) (diskplan.Plan, error) {
 	if observed.SizeBytes == 0 {
 		return diskplan.Plan{}, fmt.Errorf(
 			"validated target disk size is required",
+		)
+	}
+
+	// L213: the root steps check the disk by these two before they write.
+	if observed.DevNum == "" || observed.DiskSeq == 0 {
+		return diskplan.Plan{}, fmt.Errorf(
+			"lsblk did not report the device number and disk sequence number of the target disk; nothing was changed",
 		)
 	}
 
@@ -81,11 +139,17 @@ func Build(input Input) (diskplan.Plan, error) {
 		)
 	}
 
-	rootBytes := observed.SizeBytes - reserved - ESPBytes
-	if input.EnableRecovery {
-		rootBytes -= RecoveryBytes
+	// Q259: the question leaves the partition out on a smaller disk; this
+	// stops a preset or any other path that still asks for it.
+	if input.EnableRecovery && !RecoveryFits(observed.SizeBytes) {
+		return diskplan.Plan{}, fmt.Errorf(
+			"the recovery partition needs a disk of at least %d GiB, and this disk has %d bytes; nothing was changed",
+			MinimumRecoveryDiskBytes>>30,
+			observed.SizeBytes,
+		)
 	}
-	rootBytes = alignDown(rootBytes, AlignmentBytes)
+
+	rootBytes := RootBytes(observed.SizeBytes, input.EnableRecovery)
 
 	if rootBytes < minimumRootBytes {
 		return diskplan.Plan{}, fmt.Errorf(
@@ -103,6 +167,8 @@ func Build(input Input) (diskplan.Plan, error) {
 			WWN:         observed.WWN,
 			SizeBytes:   observed.SizeBytes,
 			GPTDiskGUID: diskGUID,
+			DevNum:      observed.DevNum,
+			DiskSeq:     observed.DiskSeq,
 		},
 		ESP: diskplan.Partition{
 			Role:      diskplan.RoleESP,

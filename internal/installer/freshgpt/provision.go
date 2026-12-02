@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"strconv"
 	"strings"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/roothelper"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootdisk"
 )
 
 type Input struct {
@@ -49,13 +50,30 @@ func (execRunner) Output(
 }
 
 func Provision(ctx context.Context, input Input) (Result, error) {
-	return provision(ctx, input, execRunner{})
+	return provision(ctx, input, execRunner{}, RunDiskStep)
+}
+
+// partitioner runs the root step that erases and partitions the disk.
+type partitioner func(context.Context, rootdisk.Request) error
+
+// RunDiskStep runs gjallar-root-disk with req and checks that it answered
+// for the same operation.
+func RunDiskStep(ctx context.Context, req rootdisk.Request) error {
+	var res rootdisk.Result
+	if err := roothelper.Run(ctx, roothelper.Disk, req, &res); err != nil {
+		return err
+	}
+	if res.Op != req.Op {
+		return fmt.Errorf("the disk step answered for %q, not %q", res.Op, req.Op)
+	}
+	return nil
 }
 
 func provision(
 	ctx context.Context,
 	input Input,
 	runner commandRunner,
+	partition partitioner,
 ) (Result, error) {
 	if input.Out == nil {
 		return Result{}, fmt.Errorf("fresh GPT output writer is required")
@@ -69,6 +87,12 @@ func provision(
 
 	p := input.Plan
 	disk := strings.TrimSpace(p.TargetDisk.Path)
+	if p.TargetDisk.DevNum == "" || p.TargetDisk.DiskSeq == 0 {
+		return Result{}, fmt.Errorf(
+			"the plan for %s has no device number and disk sequence number; nothing was changed",
+			disk,
+		)
+	}
 
 	fmt.Fprintf(
 		input.Out,
@@ -79,70 +103,15 @@ func provision(
 	// Destructive authority belongs to installconfirm. This package has no
 	// prompt/bypass of its own and must only be called after that gate.
 	//
-	// sgdisk --zap-all only removes partition tables. A previously used disk
-	// (an earlier attempt, or any OS with an ESP at 1 MiB) keeps filesystem
-	// and LUKS signatures at the offsets the canonical layout reuses, which
-	// verify() then correctly refuses. Erase them while the old partitions
-	// still exist; verify() keeps rejecting anything that survives.
-	if err := eraseExistingSignatures(ctx, runner, disk); err != nil {
-		return Result{}, err
+	// One root step (gjallar-root-disk, L213) opens the disk once, checks
+	// that it is the confirmed disk by device number, disk sequence number,
+	// size, model and serial, erases old signatures on every partition and
+	// the disk, writes the new table and checks the result, all on that one
+	// open file. Nothing here names the disk by path to a root tool.
+	if err := partition(ctx, partitionRequest(p)); err != nil {
+		return Result{}, fmt.Errorf("partition %s: %w", disk, err)
 	}
 
-	if err := runner.Run(
-		ctx,
-		"sudo",
-		"sgdisk",
-		"--zap-all",
-		disk,
-	); err != nil {
-		return Result{}, fmt.Errorf("erase target GPT: %w", err)
-	}
-
-	if err := runner.Run(
-		ctx,
-		"sudo",
-		"sgdisk",
-		"--disk-guid="+strings.ToLower(p.TargetDisk.GPTDiskGUID),
-		disk,
-	); err != nil {
-		return Result{}, fmt.Errorf("set canonical GPT disk GUID: %w", err)
-	}
-
-	// Allocate in canonical order. sgdisk's aligned default start is used for
-	// partition 1; subsequent partitions begin at the next aligned free sector.
-	if err := createPartition(ctx, runner, disk, p.ESP); err != nil {
-		return Result{}, fmt.Errorf("create ESP: %w", err)
-	}
-	if err := createPartition(
-		ctx,
-		runner,
-		disk,
-		p.Root.Partition,
-	); err != nil {
-		return Result{}, fmt.Errorf("create root partition: %w", err)
-	}
-	if p.Recovery != nil {
-		if err := createPartition(
-			ctx,
-			runner,
-			disk,
-			*p.Recovery,
-		); err != nil {
-			return Result{}, fmt.Errorf(
-				"create recovery partition: %w",
-				err,
-			)
-		}
-	}
-
-	if err := runner.Run(
-		ctx,
-		"sudo",
-		"partprobe",
-		disk,
-	); err != nil {
-		return Result{}, fmt.Errorf("reread fresh GPT: %w", err)
-	}
 	if err := runner.Run(
 		ctx,
 		"sudo",
@@ -173,75 +142,73 @@ func provision(
 	return result, nil
 }
 
-func eraseExistingSignatures(
-	ctx context.Context,
-	runner commandRunner,
-	disk string,
-) error {
-	raw, err := runner.Output(
-		ctx,
-		"lsblk", "-J", "-p", "--tree", "-o", "PATH,TYPE", "--", disk,
-	)
-	if err != nil {
-		return fmt.Errorf("inventory existing target partitions: %w", err)
+// DiskOf is the identity the root steps check before they touch the disk.
+func DiskOf(d diskplan.Disk) rootdisk.Disk {
+	return rootdisk.Disk{
+		Path:    strings.TrimSpace(d.Path),
+		DevNum:  d.DevNum,
+		DiskSeq: d.DiskSeq,
+		Size:    d.SizeBytes,
+		Model:   d.Model,
+		Serial:  d.Serial,
+		WWN:     d.WWN,
 	}
-	var existing tree
-	if err := json.NewDecoder(bytes.NewReader(raw)).Decode(&existing); err != nil {
-		return fmt.Errorf("decode existing target partitions: %w", err)
-	}
-	if len(existing.BlockDevices) != 1 ||
-		strings.TrimSpace(existing.BlockDevices[0].Path) != disk {
-		return fmt.Errorf("existing partition inventory did not resolve %s", disk)
-	}
-
-	for _, part := range existing.BlockDevices[0].Children {
-		if part.Type != "part" {
-			continue
-		}
-		if !strings.HasPrefix(part.Path, "/dev/") {
-			return fmt.Errorf("unexpected existing partition path %q", part.Path)
-		}
-		if err := runner.Run(ctx, "sudo", "wipefs", "--all", "--", part.Path); err != nil {
-			return fmt.Errorf("erase signatures on %s: %w", part.Path, err)
-		}
-	}
-	if err := runner.Run(ctx, "sudo", "wipefs", "--all", "--", disk); err != nil {
-		return fmt.Errorf("erase signatures on %s: %w", disk, err)
-	}
-	return nil
 }
 
-func createPartition(
-	ctx context.Context,
-	runner commandRunner,
-	disk string,
-	part diskplan.Partition,
-) error {
-	if part.SizeBytes%(1024*1024) != 0 {
-		return fmt.Errorf(
-			"partition %d size %d is not MiB aligned",
-			part.Number,
-			part.SizeBytes,
-		)
+// ClearESPRequest asks the root step to zero this run's ESP, found by its
+// number on the confirmed disk and checked by size and PARTUUID.
+// FormatFATRequest asks the root step to format a planned partition of p as
+// FAT32 and mount it on mount below the new root ("boot" or "recovery").
+func FormatFATRequest(p diskplan.Plan, part diskplan.Partition, mount string) rootdisk.Request {
+	return rootdisk.Request{
+		Op:   rootdisk.OpFormatFAT,
+		Disk: DiskOf(p.TargetDisk),
+		FAT: &rootdisk.FAT{
+			Partition: rootdisk.Partition{
+				Number:   part.Number,
+				Size:     part.SizeBytes,
+				PartUUID: strings.ToLower(part.PARTUUID),
+			},
+			Label: strings.TrimSpace(part.Filesystem.Label),
+			Mount: mount,
+		},
 	}
+}
 
-	number := strconv.FormatUint(uint64(part.Number), 10)
-	sizeMiB := part.SizeBytes / (1024 * 1024)
-
-	args := []string{
-		"sgdisk",
-		"--new=" + number + ":0:+" + strconv.FormatUint(sizeMiB, 10) + "M",
-		"--typecode=" + number + ":" + strings.ToLower(part.TypeGUID),
-		"--change-name=" + number + ":" + part.Label,
-		"--partition-guid=" + number + ":" + strings.ToLower(part.PARTUUID),
-		disk,
+func ClearESPRequest(p diskplan.Plan) rootdisk.Request {
+	return rootdisk.Request{
+		Op:   rootdisk.OpClearESP,
+		Disk: DiskOf(p.TargetDisk),
+		ESP: &rootdisk.Partition{
+			Number:   p.ESP.Number,
+			Size:     p.ESP.SizeBytes,
+			PartUUID: strings.ToLower(p.ESP.PARTUUID),
+		},
 	}
+}
 
-	return runner.Run(
-		ctx,
-		"sudo",
-		args...,
-	)
+// partitionRequest lists the partitions in canonical order: ESP, root,
+// then recovery. sgdisk places each at the next aligned free sector.
+func partitionRequest(p diskplan.Plan) rootdisk.Request {
+	parts := []diskplan.Partition{p.ESP, p.Root.Partition}
+	if p.Recovery != nil {
+		parts = append(parts, *p.Recovery)
+	}
+	req := rootdisk.Request{
+		Op:       rootdisk.OpPartition,
+		Disk:     DiskOf(p.TargetDisk),
+		DiskGUID: strings.ToLower(p.TargetDisk.GPTDiskGUID),
+	}
+	for _, part := range parts {
+		req.Partitions = append(req.Partitions, rootdisk.Partition{
+			Number:   part.Number,
+			Size:     part.SizeBytes,
+			TypeGUID: strings.ToLower(part.TypeGUID),
+			Label:    part.Label,
+			PartUUID: strings.ToLower(part.PARTUUID),
+		})
+	}
+	return req
 }
 
 type tree struct {
@@ -253,6 +220,8 @@ type device struct {
 	Type     string   `json:"type"`
 	PTType   string   `json:"pttype"`
 	PTUUID   string   `json:"ptuuid"`
+	MajMin   string   `json:"maj:min"`
+	DiskSeq  uint64   `json:"disk-seq"`
 	Children []device `json:"children"`
 
 	PartN     uint   `json:"partn"`
@@ -275,7 +244,7 @@ func verify(
 		"-b",
 		"-p",
 		"-o",
-		"PATH,TYPE,SIZE,FSTYPE,PTTYPE,PTUUID,PARTN,PARTLABEL,PARTTYPE,PARTUUID",
+		"PATH,TYPE,MAJ:MIN,DISK-SEQ,SIZE,FSTYPE,PTTYPE,PTUUID,PARTN,PARTLABEL,PARTTYPE,PARTUUID",
 		"--",
 		plan.TargetDisk.Path,
 	)
@@ -317,6 +286,19 @@ func verify(
 		return fmt.Errorf(
 			"fresh GPT target changed block type to %q",
 			disk.Type,
+		)
+	}
+	// The root step checked the disk on its open file. This read goes by
+	// path again, so it must still be that disk (L213).
+	if strings.TrimSpace(disk.MajMin) != plan.TargetDisk.DevNum ||
+		disk.DiskSeq != plan.TargetDisk.DiskSeq {
+		return fmt.Errorf(
+			"%s is no longer the disk that was confirmed (device %s, disk sequence number %d; the plan says %s, %d)",
+			plan.TargetDisk.Path,
+			strings.TrimSpace(disk.MajMin),
+			disk.DiskSeq,
+			plan.TargetDisk.DevNum,
+			plan.TargetDisk.DiskSeq,
 		)
 	}
 	if !strings.EqualFold(disk.PTType, "gpt") {

@@ -2,10 +2,12 @@
   config,
   pkgs,
   sourceRevision,
+  # ODDC catalog for the installer; only the stick has one (Plane 416).
+  oddc ? null,
 }:
 let
   gjallarctl = pkgs.callPackage ../../pkgs/gjallarctl { };
-  installer = pkgs.callPackage ../../pkgs/gjallar-installer { };
+  installer = pkgs.callPackage ../../pkgs/gjallar-installer { inherit oddc; };
   recoveryInstall = pkgs.callPackage ../../pkgs/gjallar-recovery-install { };
   recoveryExecutor = pkgs.writeShellApplication {
     name = "gjallar-recovery-execute";
@@ -56,7 +58,7 @@ let
           '  gjallar-recover repair-boot ROOT' \
           '  gjallar-recover rebuild ROOT FLAKE#HOST' \
           '  gjallar-recover developer-off' \
-          '  gjallar-recover guided {repair|reinstall|fresh}' \
+          '  gjallar-recover guided {repair|reinstall|fresh [--channel CHANNEL]|move {new-disk|bring-over}}' \
           '  gjallar-recover install'
       }
 
@@ -67,12 +69,41 @@ let
         fi
       }
 
+      # In page mode (the installer stick, GJALLAR_PAGES=1) text goes in the
+      # page frame, where the installer's own text is. The stick passes the
+      # frame as GJALLAR_PAGE_FRAME="COL WIDTH" (prompt.PageEnviron, from
+      # calmmenu.FrameFor); anything else there is ignored and the text
+      # goes out plain.
+      page_width=0
+      page_col=1
+      if [ "''${GJALLAR_PAGES:-}" = 1 ] && [[ "''${GJALLAR_PAGE_FRAME:-}" =~ ^([0-9]{1,4})\ ([0-9]{1,4})$ ]]; then
+        col=$((10#''${BASH_REMATCH[1]}))
+        width=$((10#''${BASH_REMATCH[2]}))
+        if [ "$col" -ge 1 ] && [ "$width" -ge 1 ]; then
+          page_col=$col
+          page_width=$width
+        fi
+      fi
+
+      say() {
+        if [ "$page_width" -eq 0 ]; then
+          printf '%s\n' "$@"
+          return
+        fi
+        printf '%s\n' "$@" | fold -s -w "$page_width" | while IFS= read -r part; do
+          printf '\033[%dG%s\n' "$page_col" "$part"
+        done
+      }
+
       confirm_phrase() {
         expected="$1"
+        if [ "$page_width" -gt 0 ]; then
+          printf '\n\033[%dG' "$page_col"
+        fi
         printf 'Type %s to continue: ' "$expected"
         read -r answer
         [ "$answer" = "$expected" ] || {
-          printf '%s\n' 'Cancelled.' >&2
+          say 'Cancelled.' >&2
           exit 1
         }
       }
@@ -188,7 +219,6 @@ let
       prepare_installer_device_config() {
         live_repo=/run/gjallarOS/repo
         runtime_config=/run/gjallarOS/device-config/user.config.json
-        fallback_config=/etc/gjallar/installer-fallback-user.config.json
         target_config="$live_repo/user.config.json"
 
         [ -f "$live_repo/flake.nix" ] || return 0
@@ -198,7 +228,7 @@ let
         if [ -e "$runtime_config" ]; then
           if [ ! -s "$runtime_config" ]; then
             printf '%s\n' \
-              'ERROR: runtime device configuration exists but is empty; refusing embedded fallback.' >&2
+              'ERROR: runtime device configuration exists but is empty.' >&2
             return 1
           fi
 
@@ -212,19 +242,10 @@ let
           return 0
         fi
 
-        if [ -s "$fallback_config" ]; then
-          ${pkgs.coreutils}/bin/install \
-            -m 0600 \
-            "$fallback_config" \
-            "$target_config"
-
-          printf '%s\n' \
-            'Installer configuration source: embedded device configuration.'
-          return 0
-        fi
-
+        # The image carries no answers (L78). A reinstall reads the installed
+        # system's after unlock; everything else is asked.
         printf '%s\n' \
-          'Installer configuration source: interactive fallback.'
+          'Installer configuration source: none given to recovery.'
       }
 
       run_installer() {
@@ -564,26 +585,59 @@ let
           mode="''${2:-}"
           case "$mode" in
             repair)
-              printf '%s\n' \
+              say \
                 'Guided mode: REPAIR EXISTING INSTALLATION' \
                 'Disk formatting is forbidden. Unlock with a human recovery credential, then use repair-boot or rebuild.'
               ;;
             reinstall)
-              printf '%s\n' \
+              say \
                 'Guided mode: REINSTALL EXISTING INSTALLATION' \
                 'Existing partitions and encrypted data must be detected before any installer runs.'
               confirm_phrase REINSTALL-EXISTING
               run_installer --recovery --accept-existing
               ;;
             fresh)
-              printf '%s\n' \
+              # The installer stick's Advanced entry passes a channel; only
+              # the three channel names get through.
+              channel_args=()
+              if [ "$#" -eq 4 ] && [ "$3" = --channel ]; then
+                case "$4" in
+                  stable | staging | dev) channel_args=(--channel "$4") ;;
+                esac
+              fi
+              if [ "$#" -ne 2 ] && [ "''${#channel_args[@]}" -eq 0 ]; then
+                printf '%s\n' 'Usage: gjallar-recover guided fresh [--channel stable|staging|dev]' >&2
+                exit 2
+              fi
+              say \
                 'DANGER: GUIDED FRESH INSTALL MODE' \
                 'Select the target disk in the installer and confirm its destructive plan.'
               confirm_phrase ERASE-FOR-FRESH-INSTALL
-              run_installer --recovery
+              run_installer --recovery "''${channel_args[@]}"
+              ;;
+            move)
+              # The mode is one of two fixed words; the installer takes every
+              # other answer from the old disk.
+              case "''${3:-}" in
+                new-disk | bring-over) ;;
+                *)
+                  printf '%s\n' 'Usage: gjallar-recover guided move {new-disk|bring-over}' >&2
+                  exit 2
+                  ;;
+              esac
+              if [ "$#" -ne 3 ]; then
+                printf '%s\n' 'Usage: gjallar-recover guided move {new-disk|bring-over}' >&2
+                exit 2
+              fi
+              require_root
+              say \
+                'DANGER: GUIDED MOVE TO A NEW DISK' \
+                'The old disk is only read. The new disk you select in the installer is erased.'
+              confirm_phrase ERASE-FOR-MOVE
+              run_installer --recovery --move "$3"
               ;;
             *)
-              printf '%s\n' 'Usage: gjallar-recover guided {repair|reinstall|fresh}' >&2
+              printf '%s\n' 'Usage: gjallar-recover guided {repair|reinstall|fresh [--channel CHANNEL]|move {new-disk|bring-over}}' >&2
               exit 2
               ;;
           esac
@@ -632,7 +686,7 @@ let
       'repair-boot:write the boot entries of a mounted root again'
       'rebuild:rebuild a mounted root from FLAKE#HOST'
       'developer-off:turn developer mode off and go back to the official system'
-      'guided:guided repair, reinstall or fresh install'
+      'guided:guided repair, reinstall, fresh install or move to a new disk'
       'install:run the installer after the recovery console erased the disk'
     )
     if (( CURRENT == 2 )); then
@@ -654,7 +708,11 @@ let
         (( CURRENT == 3 )) && _directories
         ;;
       guided)
-        (( CURRENT == 3 )) && compadd repair reinstall fresh
+        if (( CURRENT == 3 )); then
+          compadd repair reinstall fresh move
+        elif (( CURRENT == 4 )) && [[ $words[3] == move ]]; then
+          compadd new-disk bring-over
+        fi
         ;;
     esac
   '';

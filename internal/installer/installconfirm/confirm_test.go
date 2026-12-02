@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -33,6 +34,8 @@ func testPlan(withRecovery bool) diskplan.Plan {
 			WWN:         "eui.0011223344556677",
 			SizeBytes:   1000204886016,
 			GPTDiskGUID: testDiskGUID,
+			DevNum:      "259:4",
+			DiskSeq:     17,
 		},
 		ESP: diskplan.Partition{
 			Role:      diskplan.RoleESP,
@@ -95,7 +98,14 @@ func observedDisk() targetdisk.Result {
 		Serial:    "SERIAL-123",
 		WWN:       "eui.0011223344556677",
 		SizeBytes: 1000204886016,
+		DevNum:    "259:4",
+		DiskSeq:   17,
 	}
+}
+
+// sameDisk reads back the disk unchanged after the prompts.
+func sameDisk(r targetdisk.Result) Recheck {
+	return func(context.Context) (targetdisk.Result, error) { return r, nil }
 }
 
 func terminalUI(input string, out *bytes.Buffer) prompt.UI {
@@ -115,6 +125,7 @@ func TestConfirmRequiresTwoExplicitConfirmations(t *testing.T) {
 		&out,
 		testPlan(true),
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{},
 	)
 	if err != nil {
@@ -133,7 +144,7 @@ func TestConfirmRequiresTwoExplicitConfirmations(t *testing.T) {
 		"Root encryption: luks2",
 		"Have you checked the target disk name thoroughly",
 		"Are you absolutely sure you want to permanently erase /dev/nvme1n1?",
-		"Destructive installation explicitly authorized.",
+		"Confirmed: everything on /dev/nvme1n1 will be erased.",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("confirmation output missing %q:\n%s", want, text)
@@ -150,6 +161,7 @@ func TestConfirmRejectsFirstConfirmationNo(t *testing.T) {
 		&out,
 		testPlan(true),
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{},
 	)
 
@@ -167,6 +179,7 @@ func TestConfirmRejectsSecondConfirmationNo(t *testing.T) {
 		&out,
 		testPlan(true),
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{},
 	)
 
@@ -184,6 +197,7 @@ func TestConfirmUnattendedRequiresExplicitOption(t *testing.T) {
 		&out,
 		testPlan(false),
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{Unattended: true},
 	)
 	if err != nil {
@@ -207,6 +221,7 @@ func TestConfirmationDoesNotInferConsentFromRecovery(t *testing.T) {
 		&out,
 		testPlan(true),
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{},
 	)
 	if err == nil {
@@ -243,6 +258,24 @@ func TestConfirmFailsIfPhysicalIdentityChanged(t *testing.T) {
 				result.SizeBytes--
 			},
 		},
+		{
+			name: "device number",
+			mutate: func(result *targetdisk.Result) {
+				result.DevNum = "259:6"
+			},
+		},
+		{
+			name: "disk sequence number",
+			mutate: func(result *targetdisk.Result) {
+				result.DiskSeq = 18
+			},
+		},
+		{
+			name: "no disk sequence number",
+			mutate: func(result *targetdisk.Result) {
+				result.DevNum, result.DiskSeq = "", 0
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -257,6 +290,7 @@ func TestConfirmFailsIfPhysicalIdentityChanged(t *testing.T) {
 				&out,
 				testPlan(false),
 				result,
+				sameDisk(result),
 				Options{},
 			)
 			if err == nil {
@@ -280,6 +314,7 @@ func TestConfirmUsesSerialFallbackWhenWWNUnavailable(t *testing.T) {
 		&out,
 		plan,
 		result,
+		sameDisk(result),
 		Options{},
 	)
 	if err != nil {
@@ -298,9 +333,82 @@ func TestConfirmRejectsInvalidCanonicalPlan(t *testing.T) {
 		&out,
 		plan,
 		observedDisk(),
+		sameDisk(observedDisk()),
 		Options{},
 	)
 	if err == nil {
 		t.Fatal("invalid canonical plan was accepted")
+	}
+}
+
+// L213 swap point 1: a disk put in place of the target while the prompts
+// are open is refused after the answers, before anything is erased.
+func TestConfirmReadsTheDiskAgainAfterThePrompts(t *testing.T) {
+	swapped := observedDisk()
+	swapped.DiskSeq = 18
+	for _, c := range []struct {
+		name    string
+		input   string
+		options Options
+	}{
+		{"prompts", "y\ny\n", Options{}},
+		{"unattended", "", Options{Unattended: true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			reads := 0
+			err := Confirm(
+				context.Background(),
+				terminalUI(c.input, &out),
+				&out,
+				testPlan(false),
+				observedDisk(),
+				func(context.Context) (targetdisk.Result, error) {
+					reads++
+					return swapped, nil
+				},
+				c.options,
+			)
+			if err == nil || !strings.Contains(err.Error(), "nothing was erased") {
+				t.Fatalf("swapped disk accepted: %v", err)
+			}
+			if reads != 1 || strings.Contains(out.String(), "Confirmed:") {
+				t.Fatalf("reads %d, output %s", reads, out.String())
+			}
+		})
+	}
+}
+
+func TestConfirmStopsWhenTheDiskCannotBeReadAgain(t *testing.T) {
+	var out bytes.Buffer
+	err := Confirm(
+		context.Background(),
+		terminalUI("y\ny\n", &out),
+		&out,
+		testPlan(false),
+		observedDisk(),
+		func(context.Context) (targetdisk.Result, error) {
+			return targetdisk.Result{}, errors.New("target disk /dev/nvme1n1 is gone")
+		},
+		Options{},
+	)
+	if err == nil || !strings.Contains(err.Error(), "is gone") {
+		t.Fatalf("err %v", err)
+	}
+	if err := Confirm(context.Background(), terminalUI("y\ny\n", &out), &out, testPlan(false), observedDisk(), nil, Options{}); err == nil {
+		t.Fatal("confirm ran without a way to read the disk again")
+	}
+}
+
+// The plan without the two numbers is refused before any prompt.
+func TestConfirmNeedsTheDiskNumbersInThePlan(t *testing.T) {
+	plan := testPlan(false)
+	plan.TargetDisk.DevNum, plan.TargetDisk.DiskSeq = "", 0
+	result := observedDisk()
+	result.DevNum, result.DiskSeq = "", 0
+	var out bytes.Buffer
+	err := Confirm(context.Background(), terminalUI("y\ny\n", &out), &out, plan, result, sameDisk(result), Options{})
+	if err == nil || strings.Contains(out.String(), "erase") {
+		t.Fatalf("err %v, output %s", err, out.String())
 	}
 }

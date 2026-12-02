@@ -16,7 +16,14 @@ import (
 	"strings"
 )
 
-const nixOSISOLabel = "NIXOS_ISO"
+// Volume labels of gjallarOS boot media: the installer stick, and the
+// recovery ISO (gjallar-recovery-<release>-<arch>). After copytoram the
+// medium has no mount left, so the label is what still keeps it off the
+// target list.
+const (
+	stickLabel          = "GJALLAR_STICK"
+	recoveryLabelPrefix = "gjallar-recovery-"
+)
 
 var installationMediaMounts = map[string]bool{
 	"/iso":               true,
@@ -43,6 +50,28 @@ type Result struct {
 	Model     string
 	Serial    string
 	WWN       string
+	SizeBytes uint64
+	// DevNum is the kernel device number as "major:minor" and DiskSeq the
+	// kernel's disk sequence number (Linux 5.15+). A disk put in later gets a
+	// new DiskSeq even when it takes the same name, so the two pin the disk
+	// that was shown, not only its name. Empty or 0 when lsblk did not say.
+	DevNum  string
+	DiskSeq uint64
+	// Transport is lsblk's TRAN (usb, nvme, sata, ...), empty when unknown.
+	Transport  string
+	Rotational bool
+	Removable  bool
+	Partitions []Partition
+}
+
+// Partition is what the disk list shows of one partition before the erase.
+// Every text field comes from the disk itself and is untrusted.
+type Partition struct {
+	Path      string
+	FSType    string
+	Label     string
+	PartLabel string
+	PartType  string
 	SizeBytes uint64
 }
 
@@ -143,19 +172,40 @@ func validate(ctx context.Context, input Input, runner commandRunner) (Result, e
 	}
 	if input.MinSizeBytes > 0 && disk.Size < input.MinSizeBytes {
 		return Result{}, fmt.Errorf(
-			"target disk %q is too small: %d bytes, require at least %d bytes",
+			"target disk %q is too small: %s; gjallarOS needs at least %s for the system, install swap and the first update",
 			disk.Path,
-			disk.Size,
-			input.MinSizeBytes,
+			SizeText(disk.Size),
+			SizeText(input.MinSizeBytes),
 		)
 	}
 
+	var parts []Partition
+	for _, child := range disk.Children {
+		if strings.TrimSpace(child.Type) != "part" {
+			continue
+		}
+		parts = append(parts, Partition{
+			Path:      filepath.Clean(child.Path),
+			FSType:    strings.TrimSpace(child.FSType),
+			Label:     strings.TrimSpace(child.Label),
+			PartLabel: strings.TrimSpace(child.PartLabel),
+			PartType:  strings.ToLower(strings.TrimSpace(child.PartType)),
+			SizeBytes: child.Size,
+		})
+	}
+
 	return Result{
-		Path:      filepath.Clean(disk.Path),
-		Model:     model,
-		Serial:    serial,
-		WWN:       wwn,
-		SizeBytes: disk.Size,
+		Path:       filepath.Clean(disk.Path),
+		Model:      model,
+		Serial:     serial,
+		WWN:        wwn,
+		SizeBytes:  disk.Size,
+		DevNum:     strings.TrimSpace(disk.MajMin),
+		DiskSeq:    disk.DiskSeq,
+		Transport:  strings.ToLower(strings.TrimSpace(disk.Tran)),
+		Rotational: bool(disk.Rota),
+		Removable:  bool(disk.RM),
+		Partitions: parts,
 	}, nil
 }
 
@@ -168,7 +218,7 @@ func lsblkArgs(path string) []string {
 		// crypt mappings) as flat siblings; --tree keeps them nested.
 		"--tree",
 		"-o",
-		"PATH,TYPE,MODEL,SERIAL,WWN,SIZE,LABEL,MOUNTPOINTS",
+		"PATH,TYPE,MODEL,SERIAL,WWN,MAJ:MIN,DISK-SEQ,SIZE,LABEL,MOUNTPOINTS,TRAN,ROTA,RM,FSTYPE,PARTLABEL,PARTTYPE",
 		"--",
 		path,
 	}
@@ -184,12 +234,33 @@ type blockDevice struct {
 	Model       string        `json:"model"`
 	Serial      string        `json:"serial"`
 	WWN         string        `json:"wwn"`
+	MajMin      string        `json:"maj:min"`
+	DiskSeq     uint64        `json:"disk-seq"`
 	Size        uint64        `json:"size"`
 	Label       string        `json:"label"`
 	PartLabel   string        `json:"partlabel"`
 	PkName      string        `json:"pkname"`
 	MountPoints []string      `json:"mountpoints"`
+	Tran        string        `json:"tran"`
+	Rota        lsblkBool     `json:"rota"`
+	RM          lsblkBool     `json:"rm"`
+	FSType      string        `json:"fstype"`
+	PartType    string        `json:"parttype"`
 	Children    []blockDevice `json:"children"`
+}
+
+// lsblkBool reads ROTA and RM: util-linux 2.37+ writes JSON true/false,
+// older versions "1"/"0". Anything else reads as false.
+type lsblkBool bool
+
+func (b *lsblkBool) UnmarshalJSON(raw []byte) error {
+	switch strings.Trim(string(raw), `"`) {
+	case "true", "1":
+		*b = true
+	default:
+		*b = false
+	}
+	return nil
 }
 
 func containsRootMount(device blockDevice) bool {
@@ -227,8 +298,13 @@ func activeUse(device blockDevice) []string {
 	return active
 }
 
+func bootMediaLabel(label string) bool {
+	label = strings.TrimSpace(label)
+	return strings.EqualFold(label, stickLabel) || strings.HasPrefix(strings.ToLower(label), recoveryLabelPrefix)
+}
+
 func containsInstallationMedia(device blockDevice) bool {
-	if strings.EqualFold(strings.TrimSpace(device.Label), nixOSISOLabel) {
+	if bootMediaLabel(device.Label) {
 		return true
 	}
 	for _, mount := range device.MountPoints {

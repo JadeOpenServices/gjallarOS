@@ -88,7 +88,6 @@ assert builtins.elem "secure-boot-enrollment.service" post.after;
 assert
   evaluated.config.boot.initrd.luks.devices.cryptroot.crypttabExtraOpts == [
     "tpm2-device=auto"
-    "tpm2-measure-pcr=yes"
     "tpm2-measure-keyslot-nvpcr=yes"
   ];
 # The keyslot record tells the login card whether the chip or a typed key

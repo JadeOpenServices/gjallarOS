@@ -3,17 +3,20 @@ package rootprovision
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootformat"
 )
 
 const (
 	testPartUUID = "11111111-aaaa-bbbb-cccc-222222222222"
 	testLUKSUUID = "abcd1234-1111-2222-3333-abcdefabcdef"
+	testKeyCheck = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
 type fakeRunner struct {
@@ -21,6 +24,17 @@ type fakeRunner struct {
 	inputSizes []int
 	outputs    map[string][]byte
 	errors     map[string]error
+	// formatted is what the fake root step answers, formatErr its error.
+	formatted rootformat.Result
+	formatErr error
+}
+
+// Format stands in for gjallar-root-format. It is recorded with the other
+// calls, so the tests see it in order.
+func (f *fakeRunner) Format(_ context.Context, req rootformat.Request) (rootformat.Result, error) {
+	f.calls = append(f.calls, []string{"root-format", req.Partition, fmt.Sprint(req.Size)})
+	f.inputSizes = append(f.inputSizes, len(req.Key))
+	return f.formatted, f.formatErr
 }
 
 func commandKey(name string, args ...string) string {
@@ -139,15 +153,13 @@ func runner(fs string) *fakeRunner {
 				uint64(900*1024*1024*1024),
 				testPartUUID,
 			)),
-			commandKey(
-				"sudo", "cryptsetup", "luksUUID", partition,
-			): []byte(testLUKSUUID + "\n"),
 		},
 		errors: map[string]error{
 			commandKey(
 				"findmnt", "-n", "--mountpoint", "/mnt",
 			): exitCodeError{1},
 		},
+		formatted: rootformat.Result{LUKSUUID: testLUKSUUID, KeyCheck: testKeyCheck},
 	}
 	for _, sub := range Subvolumes {
 		r.outputs[commandKey(
@@ -177,6 +189,7 @@ func TestProvisionLUKS2BtrfsRoot(t *testing.T) {
 			Out:        &out,
 		},
 		r,
+		r,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -192,8 +205,7 @@ func TestProvisionLUKS2BtrfsRoot(t *testing.T) {
 	joined := callsText(r.calls)
 
 	for _, required := range []string{
-		"cryptsetup luksFormat --type luks2 --batch-mode --key-file - /dev/nvme1n1p2",
-		"cryptsetup open --type luks2 --key-file - /dev/nvme1n1p2 cryptroot",
+		"root-format /dev/nvme1n1p2 966367641600\nsudo mkfs.btrfs",
 		"mkfs.btrfs -f -L GJALLAROS /dev/mapper/cryptroot",
 		"mount -o subvolid=5 /dev/mapper/cryptroot /mnt",
 		"btrfs subvolume create /mnt/@home",
@@ -216,8 +228,15 @@ func TestProvisionLUKS2BtrfsRoot(t *testing.T) {
 		t.Fatalf("snapshots must stay unmounted in the new system:\n%s", joined)
 	}
 
-	if len(r.inputSizes) != 2 {
-		t.Fatalf("expected secret on stdin twice, got %v", r.inputSizes)
+	if len(r.inputSizes) != 1 {
+		t.Fatalf("expected the secret once, for the root step, got %v", r.inputSizes)
+	}
+	if result.KeyCheck != testKeyCheck || result.LUKSUUID != testLUKSUUID {
+		t.Fatalf("result = %+v", result)
+	}
+	if strings.Contains(joined, "cryptsetup luksFormat") || strings.Contains(joined, "cryptsetup open") ||
+		strings.Contains(joined, "luksUUID") {
+		t.Fatalf("cryptsetup ran outside the root step:\n%s", joined)
 	}
 }
 
@@ -234,6 +253,7 @@ func TestSecretNeverAppearsInArgumentsOrOutput(t *testing.T) {
 			Passphrase: []byte(secret),
 			Out:        &out,
 		},
+		r,
 		r,
 	)
 	if err != nil {
@@ -273,6 +293,7 @@ func TestExistingSignatureIsRejectedBeforeMutation(t *testing.T) {
 			Out:        &out,
 		},
 		r,
+		r,
 	)
 
 	if err == nil || !strings.Contains(err.Error(), "already contains") {
@@ -280,7 +301,7 @@ func TestExistingSignatureIsRejectedBeforeMutation(t *testing.T) {
 	}
 
 	for _, call := range r.calls {
-		if strings.Contains(strings.Join(call, " "), "luksFormat") {
+		if call[0] == "root-format" {
 			t.Fatalf("destructive mutation ran: %v", call)
 		}
 	}
@@ -298,6 +319,7 @@ func TestTPMEnrollmentIsOutsideThisStage(t *testing.T) {
 			Passphrase: []byte("secret"),
 			Out:        &out,
 		},
+		r,
 		r,
 	)
 	if err != nil {
@@ -338,6 +360,7 @@ func TestExt4RootRejectedBeforeMutation(t *testing.T) {
 			Out:        &out,
 		},
 		r,
+		r,
 	)
 	if err == nil {
 		t.Fatal("ext4 fresh root was accepted")
@@ -348,8 +371,7 @@ func TestExt4RootRejectedBeforeMutation(t *testing.T) {
 
 	joined := callsText(r.calls)
 	for _, forbidden := range []string{
-		"luksFormat",
-		"cryptsetup open",
+		"root-format",
 		"mkfs.ext4",
 		"mkfs.btrfs",
 		"mount ",
@@ -375,6 +397,7 @@ func TestWrongSubvolumeStopsAndUnmounts(t *testing.T) {
 		context.Background(),
 		Input{Plan: testPlan("btrfs"), Passphrase: []byte("correct horse battery staple"), Out: &out},
 		r,
+		r,
 	)
 	if err == nil || !strings.Contains(err.Error(), "/mnt/home mismatch") {
 		t.Fatalf("expected subvolume mismatch, got %v", err)
@@ -385,5 +408,59 @@ func TestWrongSubvolumeStopsAndUnmounts(t *testing.T) {
 	}
 	if !strings.HasSuffix(joined, "sudo umount -R /mnt\nsudo cryptsetup close cryptroot") {
 		t.Fatalf("expected cleanup, got:\n%s", joined)
+	}
+}
+
+// The key check is bound to the mapping name: any other name stops before
+// the root step.
+func TestOtherMappingNameStopsBeforeRootStep(t *testing.T) {
+	p := testPlan("btrfs")
+	p.Root.Encryption.MappingName = "other"
+	r := runner("btrfs")
+	var out bytes.Buffer
+	_, err := provision(context.Background(), Input{Plan: p, Passphrase: []byte("SYNTHETIC"), Out: &out}, r, r)
+	if err == nil || !strings.Contains(err.Error(), "is not \"cryptroot\"") {
+		t.Fatalf("other mapping name accepted: %v", err)
+	}
+	if len(r.calls) != 0 {
+		t.Fatalf("ran commands: %s", callsText(r.calls))
+	}
+}
+
+// A failed root step leaves nothing for the installer to close: the step
+// closes its own mapping, and nothing is formatted on top.
+func TestRootStepErrorStops(t *testing.T) {
+	r := runner("btrfs")
+	r.formatErr = errors.New("SYNTHETIC root step failure")
+	var out bytes.Buffer
+	_, err := provision(context.Background(), Input{Plan: testPlan("btrfs"), Passphrase: []byte("SYNTHETIC"), Out: &out}, r, r)
+	if err == nil || !strings.Contains(err.Error(), "SYNTHETIC root step failure") {
+		t.Fatalf("err = %v", err)
+	}
+	if last := r.calls[len(r.calls)-1]; last[0] != "root-format" {
+		t.Fatalf("went on after the root step failed:\n%s", callsText(r.calls))
+	}
+}
+
+// An answer that is not a UUID and a 64-digit key check closes the open
+// container and stops.
+func TestBadRootStepAnswerClosesAndStops(t *testing.T) {
+	for name, bad := range map[string]rootformat.Result{
+		"short key check": {LUKSUUID: testLUKSUUID, KeyCheck: "abcd"},
+		"upper key check": {LUKSUUID: testLUKSUUID, KeyCheck: strings.ToUpper(testKeyCheck)},
+		"no uuid":         {KeyCheck: testKeyCheck},
+		"path as uuid":    {LUKSUUID: "../../x", KeyCheck: testKeyCheck},
+	} {
+		r := runner("btrfs")
+		r.formatted = bad
+		var out bytes.Buffer
+		_, err := provision(context.Background(), Input{Plan: testPlan("btrfs"), Passphrase: []byte("SYNTHETIC"), Out: &out}, r, r)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if joined := callsText(r.calls); !strings.HasSuffix(joined, "root-format /dev/nvme1n1p2 966367641600\nsudo cryptsetup close cryptroot") {
+			t.Errorf("%s: expected only the close after the root step, got:\n%s", name, joined)
+		}
 	}
 }

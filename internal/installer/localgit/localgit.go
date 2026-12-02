@@ -15,6 +15,7 @@ var machineLocalPaths = []string{
 	"generated/state.nix",
 	"generated/hardware.nix",
 	"generated/install-state.nix",
+	"generated/root-key-check.json",
 }
 
 func trackedPath(ctx context.Context, root, relative string) bool {

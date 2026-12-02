@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/termout"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,13 @@ type Inspection struct {
 	SecureBoot bool
 	Recorded   bool
 	OwnerGUID  string
+	// PKDefaultPresent says the firmware exposes the PKDefault efivar.
+	// Older firmware does not (ThinkPad T480s, Plane 388), so a factory PK
+	// cannot be confirmed by comparison there.
+	PKDefaultPresent bool
+	// PKSHA256 is the lowercase hex SHA-256 of the active PK certificate,
+	// for ODDC factory-PK fingerprint facts (Plane 388).
+	PKSHA256 string
 	// Stage is the stage of a valid ownership record ("pending-enrollment",
 	// "pending-mok", "enrolled"); empty without one.
 	Stage       string
@@ -53,7 +61,15 @@ type ownershipRecord struct {
 	PKSHA256       string `json:"pkSha256"`
 	KEKSHA256      string `json:"kekSha256"`
 	DbSHA256       string `json:"dbSha256"`
-	UpdatedAt      string `json:"updatedAt"`
+	// FirmwarePKSHA256 is set when the shim path was prepared on firmware
+	// without a PKDefault efivar (Plane 388): the sum of the firmware PK
+	// certificate it was settled for. The pending record only stays valid
+	// while that exact PK is active.
+	FirmwarePKSHA256 string `json:"firmwarePKSHA256,omitempty"`
+	// OwnerUnknownAccepted says that PK was an unknown owner the user
+	// accepted, not one named by ODDC factory-PK facts.
+	OwnerUnknownAccepted bool   `json:"ownerUnknownAccepted,omitempty"`
+	UpdatedAt            string `json:"updatedAt"`
 }
 
 type localKeys struct {
@@ -140,6 +156,15 @@ func Inspect(ctx context.Context) (inspection Inspection, err error) {
 	if err != nil {
 		return Inspection{}, err
 	}
+	// The active PK certificate, hashed for ODDC factory-PK fingerprint
+	// facts; the efivar payload is a signature list, the cert is in it.
+	pkSHA := ""
+	if pkPresent {
+		if list := parseSignatureList(pk, true); !list.Malformed && len(list.Certs) > 0 {
+			sum := sha256.Sum256(list.Certs[0].der)
+			pkSHA = hex.EncodeToString(sum[:])
+		}
+	}
 	kek, _, err := efivarPayload("KEK")
 	if err != nil {
 		return Inspection{}, err
@@ -208,52 +233,106 @@ func Inspect(ctx context.Context) (inspection Inspection, err error) {
 
 		if defaultPresent && samePlatformKey(pk, pkDefault) {
 			return Inspection{
-				State:       StatePendingEnrollment,
-				SetupMode:   false,
-				SecureBoot:  secureBoot,
-				Recorded:    true,
-				OwnerGUID:   keys.ownerGUID,
-				Description: "gjallarOS keys are prepared and recorded while the firmware still uses its factory Platform Key.",
+				State:            StatePendingEnrollment,
+				SetupMode:        false,
+				SecureBoot:       secureBoot,
+				Recorded:         true,
+				OwnerGUID:        keys.ownerGUID,
+				PKDefaultPresent: true,
+				PKSHA256:         pkSHA,
+				Description:      "gjallarOS keys are prepared and recorded while the firmware still uses its factory Platform Key.",
+			}, nil
+		}
+
+		// Plane 388: firmware without a PKDefault efivar cannot confirm a
+		// factory PK by comparison; the record names the PK the shim path
+		// was settled for, and only that PK keeps it pending.
+		if shimRecordBindsPK(record, defaultPresent, pkSHA) {
+			return Inspection{
+				State:            StatePendingEnrollment,
+				SetupMode:        false,
+				SecureBoot:       secureBoot,
+				Recorded:         true,
+				OwnerGUID:        keys.ownerGUID,
+				PKDefaultPresent: false,
+				PKSHA256:         pkSHA,
+				Description:      "gjallarOS keys are prepared and recorded for shim; the firmware exposes no PKDefault and its Platform Key is the one the shim path was settled for.",
 			}, nil
 		}
 
 		return Inspection{
-			State:       StateInconsistent,
-			SetupMode:   false,
-			SecureBoot:  secureBoot,
-			Recorded:    true,
-			OwnerGUID:   keys.ownerGUID,
-			Description: "gjallarOS ownership metadata is valid, but the active Platform Key is neither the current gjallarOS PK nor the firmware PKDefault.",
+			State:            StateInconsistent,
+			SetupMode:        false,
+			SecureBoot:       secureBoot,
+			Recorded:         true,
+			OwnerGUID:        keys.ownerGUID,
+			PKDefaultPresent: defaultPresent,
+			PKSHA256:         pkSHA,
+			Description:      "gjallarOS ownership metadata is valid, but the active Platform Key is neither the current gjallarOS PK nor the firmware PKDefault.",
 		}, nil
 	}
 
-	// The PK is the root of the Secure Boot hierarchy. Firmware-provided
-	// may legitimately update KEK/db/dbx over time, so factory-derived state
-	// is deliberately based on the active PK matching PKDefault rather than
-	// requiring byte-identical KEK/db databases.
-	if pkPresent {
-		pkDefault, defaultPresent, err := efivarPayload("PKDefault")
-		if err != nil {
-			return Inspection{}, err
-		}
-		if defaultPresent && samePlatformKey(pk, pkDefault) {
-			return Inspection{
-				State:       StateOEMFactoryDerived,
-				SetupMode:   false,
-				SecureBoot:  secureBoot,
-				Recorded:    false,
-				Description: "The active Platform Key certificate matches the firmware PKDefault; KEK/db updates do not change OEM-root classification.",
-			}, nil
+	if !pkPresent {
+		return Inspection{
+			State:       StateForeignManaged,
+			SetupMode:   false,
+			SecureBoot:  secureBoot,
+			Recorded:    recorded,
+			PKSHA256:    pkSHA,
+			Description: "The active Secure Boot hierarchy is neither the firmware default PK nor the current gjallarOS key hierarchy.",
+		}, nil
+	}
+	pkDefault, defaultPresent, err := efivarPayload("PKDefault")
+	if err != nil {
+		return Inspection{}, err
+	}
+	return classifyPlatformKey(pk, pkDefault, defaultPresent, pkSHA, secureBoot, recorded), nil
+}
+
+// classifyPlatformKey classifies an active PK outside Setup Mode that no
+// valid gjallarOS record explains. The PK is the root of the Secure Boot
+// hierarchy. Firmware may legitimately update KEK/db/dbx over time, so
+// factory-derived state is deliberately based on the active PK matching
+// PKDefault rather than requiring byte-identical KEK/db databases.
+//
+// PKDefaultPresent must say whether the efivar exists, not whether it
+// matched: Plane 388's lenient shim path is only for firmware without one.
+// A PKDefault that differs from the PK shows the factory key was replaced.
+func classifyPlatformKey(pk, pkDefault []byte, defaultPresent bool, pkSHA string, secureBoot, recorded bool) Inspection {
+	if defaultPresent && samePlatformKey(pk, pkDefault) {
+		return Inspection{
+			State:            StateOEMFactoryDerived,
+			SetupMode:        false,
+			SecureBoot:       secureBoot,
+			Recorded:         false,
+			PKDefaultPresent: true,
+			PKSHA256:         pkSHA,
+			Description:      "The active Platform Key certificate matches the firmware PKDefault; KEK/db updates do not change OEM-root classification.",
 		}
 	}
-
+	if defaultPresent {
+		return Inspection{
+			State:            StateForeignManaged,
+			SetupMode:        false,
+			SecureBoot:       secureBoot,
+			Recorded:         recorded,
+			PKDefaultPresent: true,
+			PKSHA256:         pkSHA,
+			Description:      "The active Platform Key is not the firmware PKDefault, so the factory key was replaced; the active Secure Boot hierarchy is not the current gjallarOS key hierarchy.",
+		}
+	}
+	// Plane 388: no PKDefault efivar (older firmware, e.g. T480s), so the
+	// factory PK cannot be confirmed here; the caller decides between the
+	// y/N question (shim path) and ODDC factory-PK facts.
 	return Inspection{
-		State:       StateForeignManaged,
-		SetupMode:   false,
-		SecureBoot:  secureBoot,
-		Recorded:    recorded,
-		Description: "The active Secure Boot hierarchy is neither the firmware default PK nor the current gjallarOS key hierarchy.",
-	}, nil
+		State:            StateForeignManaged,
+		SetupMode:        false,
+		SecureBoot:       secureBoot,
+		Recorded:         recorded,
+		PKDefaultPresent: false,
+		PKSHA256:         pkSHA,
+		Description:      "The firmware exposes no PKDefault, so its Platform Key cannot be confirmed as the factory key; the active Secure Boot hierarchy is not the current gjallarOS key hierarchy.",
+	}
 }
 
 func verifyOwnershipRecord(
@@ -358,6 +437,12 @@ func acceptBoot(inspection Inspection, viaShim bool) error {
 }
 
 func RecordOwnership(ctx context.Context, stage string) error {
+	return recordOwnership(ctx, stage, "", false)
+}
+
+// recordOwnership writes the ownership record. firmwarePKSHA256 is set only
+// by the shim path on firmware without a PKDefault efivar (Plane 388).
+func recordOwnership(ctx context.Context, stage, firmwarePKSHA256 string, unknownOwnerAccepted bool) error {
 	keys, ok, err := readLocalKeys(ctx)
 	if err != nil {
 		return err
@@ -367,14 +452,16 @@ func RecordOwnership(ctx context.Context, stage string) error {
 	}
 
 	rec := ownershipRecord{
-		Schema:         1,
-		Manager:        "gjallarOS",
-		Stage:          stage,
-		SbctlOwnerGUID: keys.ownerGUID,
-		PKSHA256:       keys.pkHash,
-		KEKSHA256:      keys.kekHash,
-		DbSHA256:       keys.dbHash,
-		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		Schema:               1,
+		Manager:              "gjallarOS",
+		Stage:                stage,
+		SbctlOwnerGUID:       keys.ownerGUID,
+		PKSHA256:             keys.pkHash,
+		KEKSHA256:            keys.kekHash,
+		DbSHA256:             keys.dbHash,
+		FirmwarePKSHA256:     firmwarePKSHA256,
+		OwnerUnknownAccepted: unknownOwnerAccepted,
+		UpdatedAt:            time.Now().UTC().Format(time.RFC3339),
 	}
 
 	data, err := json.MarshalIndent(rec, "", "  ")
@@ -383,35 +470,23 @@ func RecordOwnership(ctx context.Context, stage string) error {
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp("", "gjallar-secure-boot-ownership-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-
 	if err := command(ctx, "sudo", "install", "-d", "-m", "0700",
 		filepath.Dir(OwnershipPath)); err != nil {
 		return fmt.Errorf("create Secure Boot ownership directory: %w", err)
 	}
-	if err := command(ctx, "sudo", "install", "-m", "0600",
-		tmpPath, OwnershipPath); err != nil {
+	if err := writeRootFile(ctx, data, "0600", OwnershipPath); err != nil {
 		return fmt.Errorf("install Secure Boot ownership record: %w", err)
 	}
 
 	return nil
+}
+
+// shimRecordBindsPK reports whether a valid pending record keeps the shim
+// path pending on firmware without a PKDefault efivar (Plane 388): only the
+// exact PK the record was written for counts, so a PK changed after the
+// install question makes the record inconsistent.
+func shimRecordBindsPK(record ownershipRecord, pkDefaultPresent bool, pkSHA256 string) bool {
+	return !pkDefaultPresent && pkSHA256 != "" && record.FirmwarePKSHA256 == pkSHA256
 }
 
 func readOwnership(ctx context.Context) (ownershipRecord, bool, error) {
@@ -636,9 +711,7 @@ func sudoReadFile(ctx context.Context, path string) ([]byte, error) {
 func command(ctx context.Context, name string, args ...string) error {
 	cmd := commandContext(ctx, name, args...)
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return termout.Attach(cmd)
 }
 
 // shimTrustsKey tells whether the shim that started this boot checks loaders
