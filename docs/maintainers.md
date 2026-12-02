@@ -21,6 +21,16 @@ workaround without an entry or with an overdue security review
 ([Old names](upgrading.md#old-names)). `.github/workflows/upkeep.yml` runs
 all three on every push to `dev`, on pull requests and once a week.
 
+## Device identity
+
+`/etc/machine-id` is a name, not proof. Every program can read it, root on
+any machine can set it, and a copied disk takes it to other hardware. Code
+that has to know "this is the same device" checks a key the TPM holds: USB
+trust signs its state with a TPM key, the disk unlock is sealed to the TPM,
+and settings files are signed with the TPM-sealed host key. Use the
+machine-id to tell devices apart in names, logs and file labels, never as
+the reason to accept a file or a request.
+
 ## Release cache
 
 gjallarOS patches a few packages (Noctalia, its greeter, the Nextcloud client
