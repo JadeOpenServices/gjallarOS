@@ -649,6 +649,17 @@ its journal says the statement was pushed.
 
 Run these from the checkout, on the branch the release goes to.
 
+First run the [upkeep checks](#upkeep-checks) the way the workflow does
+(without submodules). A failure here shows up on `dev` right after the tag
+otherwise, and the fix then lands after the release:
+
+```sh
+nice -n 10 ionice -c3 nix build --max-jobs 2 --cores 4 --no-link --keep-going "git+file://$PWD#checks.x86_64-linux.copies" "git+file://$PWD#checks.x86_64-linux.debt" "git+file://$PWD#checks.x86_64-linux.legacy-names"
+```
+
+New files must be `git add`ed (or `git add -N`) first, or the checks do
+not see them.
+
 1. On the release commit, set `system/release` to the new tag name.
 2. Build the makers and get the README lines. Any new file the build
    needs must be `git add`ed first (see [Release key](#1-release-key)).
