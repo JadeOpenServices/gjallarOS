@@ -12,9 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode"
 
-	"github.com/JadeOpenServices/gjallarOS/internal/installer/installlog"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/roothelper"
 	"github.com/JadeOpenServices/gjallarOS/internal/movehelper"
 )
 
@@ -77,7 +76,7 @@ func (h ExecHelper) Run(ctx context.Context, req movehelper.Request, result any)
 	stderr := &capped{max: maxStderr}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), stdout, stderr
 	if err := cmd.Run(); err != nil {
-		if text := helperError(stderr.buf.String()); text != "" {
+		if text := roothelper.ErrorText(stderr.buf.String()); text != "" {
 			return fmt.Errorf("move helper %s: %s", req.Op, text)
 		}
 		return fmt.Errorf("move helper %s: %w", req.Op, err)
@@ -105,24 +104,6 @@ func decode(raw []byte, result any) error {
 		return fmt.Errorf("read the move helper's answer: %w", err)
 	}
 	return nil
-}
-
-// helperError is the last line the helper wrote to stderr, as plain text
-// of at most 200 characters: it can quote text read from the old disk, so
-// terminal codes and other control characters are dropped.
-func helperError(stderr string) string {
-	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	var b strings.Builder
-	for _, r := range installlog.Clean(lines[len(lines)-1]) {
-		if unicode.IsPrint(r) {
-			b.WriteRune(r)
-		}
-	}
-	text := []rune(strings.TrimSpace(b.String()))
-	if len(text) > 200 {
-		text = append(text[:200], '…')
-	}
-	return string(text)
 }
 
 // capped keeps the first max bytes written to it and notes when more came.

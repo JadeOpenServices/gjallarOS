@@ -113,17 +113,6 @@
     {
       "kind": "run",
       "members": [
-        "internal/installer/recoveryresize/executor.go ExecuteFreshInstallerResize",
-        "internal/installer/rootprovision/provision.go provision"
-      ],
-      "tier": 1,
-      "item": "454",
-      "why": "Not shared yet; share the stdin-keyed LUKS2 open between provisioning and resize.",
-      "review": "2026-12-24"
-    },
-    {
-      "kind": "run",
-      "members": [
         "internal/usbtrust/action.go Mutation",
         "internal/usbtrust/action.go Valid"
       ],

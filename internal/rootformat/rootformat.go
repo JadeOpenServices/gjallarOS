@@ -41,6 +41,7 @@ import (
 
 	"github.com/JadeOpenServices/gjallarOS/internal/blockdev"
 	"github.com/JadeOpenServices/gjallarOS/internal/capped"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootrequest"
 )
 
 // Mapping is the name of the open root container. The key check covers it,
@@ -131,23 +132,12 @@ func Run(in io.Reader, out io.Writer) error {
 	return json.NewEncoder(out).Encode(res)
 }
 
+// readRequest reads and checks one request. A request that fails a check
+// is still returned, so Run can clear its key.
 func readRequest(in io.Reader) (Request, error) {
-	data, err := io.ReadAll(io.LimitReader(in, MaxRequest+1))
-	defer clear(data)
-	if err != nil {
-		return Request{}, fmt.Errorf("read the request: %w", err)
-	}
-	if len(data) > MaxRequest {
-		return Request{}, fmt.Errorf("the request is over %d bytes", MaxRequest)
-	}
 	var req Request
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return req, fmt.Errorf("read the request: %w", err)
-	}
-	if dec.More() {
-		return req, errors.New("the request has more than one value")
+	if err := rootrequest.Read(in, MaxRequest, &req); err != nil {
+		return req, err
 	}
 	if !strings.HasPrefix(req.Partition, "/dev/") || filepath.Clean(req.Partition) != req.Partition {
 		return req, fmt.Errorf("%q is not a plain /dev path", req.Partition)
