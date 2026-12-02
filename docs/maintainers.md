@@ -429,11 +429,15 @@ Proxmox host. From the laptop, put `ssh root@pve01.openjade.de` in front.
    disks (`nextcloud-pool-1` on pve01):
 
    ```sh
-   qm create 200 --name gjallaros-build --ostype l26 --machine q35 --bios ovmf --cores 6 --memory 8192 --scsihw virtio-scsi-single --agent 1 --onboot 1 --net0 virtio,bridge=vmbr250 --efidisk0 <storage>:1,efitype=4m,pre-enrolled-keys=0 --virtio0 <storage>:0,import-from=/var/tmp/gjallaros-build.qcow2 --boot order=virtio0
+   qm create 200 --name gjallaros-build --ostype l26 --machine q35 --bios ovmf --cores 6 --memory 16384 --scsihw virtio-scsi-single --agent 1 --onboot 1 --net0 virtio,bridge=vmbr250 --efidisk0 <storage>:1,efitype=4m,pre-enrolled-keys=0 --virtio0 <storage>:0,import-from=/var/tmp/gjallaros-build.qcow2 --boot order=virtio0
    qm resize 200 virtio0 80G
    qm start 200
    rm /var/tmp/gjallaros-build.qcow2
    ```
+
+   16 GB is the floor: with 8 GB the release build of the installer
+   image ran out of memory (2026-12-02). To change it on a VM that
+   already exists, use `qm set 200 --memory 16384` and restart the VM.
 
    The VM has no login at all: no password, no SSH, no console user. The
    guest agent (`--agent 1`) is the only way in, and only for root on the
