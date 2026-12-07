@@ -68,8 +68,10 @@ jobs:
         with:
           extra_nix_config: ${{ steps.cache.outputs.conf }}
 
+      # --keep-going builds everything it can, so one run lists every broken
+      # package. Any failure still fails this step and nothing gets signed.
       - name: Build
-        run: nix build --print-build-logs --out-link result '.?submodules=1#prebuilt'
+        run: nix build --keep-going --print-build-logs --out-link result '.?submodules=1#prebuilt'
 
       - name: Sign into a file cache
         env:

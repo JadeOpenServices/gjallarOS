@@ -53,6 +53,11 @@ missing still builds locally. The workflow itself downloads from the same
 cache, so a tag builds only the packages that changed since the tags before
 it.
 
+The build runs with `--keep-going`, so one broken package does not hide the
+others: a failed run lists every package that failed. Any failure still stops
+the run before signing, and nothing gets uploaded. v2026.10.75 failed this
+way on OpenCode, whose logo patch looked for a file upstream had moved.
+
 `system/release` holds the name of the last release tag. The commit that gets
 a new tag sets it to that tag first; the workflow stops when the two differ.
 Commits after a tag keep the last release name until the next one.
