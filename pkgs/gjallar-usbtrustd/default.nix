@@ -15,6 +15,7 @@ buildGoModule {
       ../../cmd/gjallar-storage-icon
       ../../cmd/gjallar-usbguard-boot
       ../../cmd/gjallar-usbtrustd
+      ../../internal/sysfs
       ../../internal/usbtrust
     ];
   };

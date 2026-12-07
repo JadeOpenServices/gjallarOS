@@ -21,6 +21,14 @@ workaround without an entry or with an overdue security review
 ([Old names](upgrading.md#old-names)). `.github/workflows/upkeep.yml` runs
 all three on every push to `dev`, on pull requests and once a week.
 
+The same workflow also builds the Go packages (`gjallarctl`,
+`gjallar-installer`, `gjallar-usbtrustd`, `gjallar-settingsd`). Each one
+builds from a list of folders in its `default.nix`, not from the whole
+repository, so a new `internal/` package must go into the list of every
+package that imports it. `go test ./...` does not catch a missing folder;
+only the Nix build does. v2026.10.74 failed in the release cache for this
+reason (`internal/sysfs` and `internal/rootrequest` missing).
+
 ## Device identity
 
 `/etc/machine-id` is a name, not proof. Every program can read it, root on
@@ -668,7 +676,7 @@ First run the [upkeep checks](#upkeep-checks) the way the workflow does
 otherwise, and the fix then lands after the release:
 
 ```sh
-nice -n 10 ionice -c3 nix build --max-jobs 2 --cores 4 --no-link --keep-going "git+file://$PWD#checks.x86_64-linux.copies" "git+file://$PWD#checks.x86_64-linux.debt" "git+file://$PWD#checks.x86_64-linux.legacy-names"
+nice -n 10 ionice -c3 nix build --max-jobs 2 --cores 4 --no-link --keep-going "git+file://$PWD#checks.x86_64-linux.copies" "git+file://$PWD#checks.x86_64-linux.debt" "git+file://$PWD#checks.x86_64-linux.legacy-names" "git+file://$PWD#gjallarctl" "git+file://$PWD#gjallar-installer" "git+file://$PWD#gjallar-usbtrustd" "git+file://$PWD#gjallar-settingsd"
 ```
 
 New files must be `git add`ed (or `git add -N`) first, or the checks do
