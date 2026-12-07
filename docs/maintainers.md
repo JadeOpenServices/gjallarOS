@@ -58,6 +58,21 @@ others: a failed run lists every package that failed. Any failure still stops
 the run before signing, and nothing gets uploaded. v2026.10.75 failed this
 way on OpenCode, whose logo patch looked for a file upstream had moved.
 
+LibreOffice and Wine compile from source for hours each. Built in one job,
+they shared the runner and ran past GitHub's 6 hour job limit
+(v2026.10.76). So the workflow has two parts:
+
+- `heavy`: one job per package (LibreOffice, Wine), each on its own runner.
+  It builds the package, or downloads it when an earlier tag already put it
+  into the cache, and hands the result to `build` as a run artifact. These
+  jobs never see the signing key.
+- `build`: starts when both `heavy` jobs are done and waits for the
+  approval. It adds their builds to its store, builds the rest of
+  `prebuilt`, signs everything and uploads it.
+
+A new heavy package (one that takes more than an hour on the runner) goes
+into the `heavy` matrix in `cache.yml` by its flake package name.
+
 `system/release` holds the name of the last release tag. The commit that gets
 a new tag sets it to that tag first; the workflow stops when the two differ.
 Commits after a tag keep the last release name until the next one.
@@ -726,9 +741,11 @@ not see them.
    Without `secret-tool` on the path, put
    `nix shell nixpkgs#libsecret -c` in front of the last `git`. The tag
    starts two workflows: the installer release (`installer-iso.yml`) and
-   the release cache (`cache.yml`). `build` runs for 1 to 6 hours.
-5. Approve the release cache. Its job waits for the `release-cache`
-   environment: open the "Release cache" run under Actions → "Review
+   the release cache (`cache.yml`). The `heavy` jobs run for up to 6
+   hours, then `build` for up to 6 more.
+5. Approve the release cache. Its `build` job waits for the
+   `release-cache` environment, and asks only once both `heavy` jobs are
+   done: open the "Release cache" run under Actions → "Review
    deployments" → tick `release-cache` → Approve. With `gh`:
 
    ```sh

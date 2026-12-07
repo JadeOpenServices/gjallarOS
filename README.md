@@ -233,8 +233,8 @@ the value below, and only then run it.
 
 | Maker | SHA-256 of the current release |
 | --- | --- |
-| `make-stick.sh` | 20067d049e2d8b2731efc08f60559248f44382519d2ace0bc84110d041a58783 |
-| `make-stick.ps1` | 5885a732b4b3c5742be1e0f0545042c8e46881ffb49be53891bf0a4360e81556 |
+| `make-stick.sh` | dba705f0110e3056235168f5fb2069be90317eaa14f590571b0bdcca682df7b5 |
+| `make-stick.ps1` | 616ef343cc1b5c9293abb29ff999a24f0d1468cbb699b8755f8ab94617931e11 |
 
 On Linux:
 
