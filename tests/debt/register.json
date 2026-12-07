@@ -56,7 +56,6 @@
       "name": "libreoffice",
       "kind": "patches",
       "members": [
-        "pkgs/libreoffice/26.8-add-dir-prereq.patch",
         "pkgs/libreoffice/dont-detect-qt-paths-from-qmake.patch",
         "pkgs/libreoffice/readd-explicit-zlib-link.patch",
         "pkgs/libreoffice/skip-broken-tests-stable.patch",
@@ -64,8 +63,8 @@
       ],
       "tier": 2,
       "item": 232,
-      "why": "Build fixes for the vendored LibreOffice 26.8.2.2.",
-      "exit": "nixpkgs ships LibreOffice 26.8.1 or later and the vendored build goes",
+      "why": "Build fixes for the vendored LibreOffice 26.8.3.1.",
+      "exit": "nixpkgs ships LibreOffice 26.8.3 or later and the vendored build goes",
       "guard": "pkgs/libreoffice/src/main.nix"
     },
     {
