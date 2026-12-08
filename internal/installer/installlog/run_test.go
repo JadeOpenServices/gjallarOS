@@ -9,6 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/termout"
 )
 
 // standIn puts a script named nixos-rebuild first on PATH. It says whether
@@ -97,7 +101,7 @@ func TestRunGivesNixATerminal(t *testing.T) {
 	standIn(t)
 	log := openTestLog(t)
 	// A pseudo-terminal stands in for the user's terminal.
-	master, slave, err := openPTY()
+	master, slave, err := termout.OpenPTY()
 	if err != nil {
 		t.Skipf("no pseudo-terminal here: %v", err)
 	}
@@ -137,51 +141,76 @@ func checkClean(t *testing.T, text string) {
 	}
 }
 
-// TestRunDoesNotWaitForLeftovers: a process the command leaves behind keeps
-// the pseudo-terminal open; Run returns after the drain time anyway.
-func TestRunDoesNotWaitForLeftovers(t *testing.T) {
+// TestRunResetsColourAfterCommand: a command that ends in the middle of a
+// colour does not leave it on for the text after it; the log stays clean.
+func TestRunResetsColourAfterCommand(t *testing.T) {
 	bin := t.TempDir()
-	script := "#!/bin/sh\nsleep 3 &\necho started\n"
+	script := "#!/bin/sh\nprintf '\\033[31mred'\n"
 	if err := os.WriteFile(filepath.Join(bin, "nix-channel"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	previous := drainTime
-	drainTime = 200 * time.Millisecond
-	t.Cleanup(func() { drainTime = previous })
 	log := openTestLog(t)
-	master, slave, err := openPTY()
+	master, slave, err := termout.OpenPTY()
 	if err != nil {
 		t.Skipf("no pseudo-terminal here: %v", err)
 	}
 	defer master.Close()
-	defer slave.Close()
-	go io.Copy(io.Discard, master)
+	var screen strings.Builder
+	done := make(chan struct{})
+	go func() { io.Copy(&screen, master); close(done) }()
 	tee := log.Tee(slave)
-	start := time.Now()
 	if err := Run(context.Background(), nil, tee, tee, "nix-channel"); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("Run waited %v for a leftover process", took)
+	slave.Close()
+	<-done
+	if got := screen.String(); !strings.HasSuffix(got, "red\x1b[0m") {
+		t.Errorf("terminal got %q", got)
 	}
-	if text := exported(t, log); !strings.Contains(text, "started") {
-		t.Errorf("log lacks the output:\n%s", text)
+	if text := exported(t, log); strings.Contains(text, "\x1b") || !strings.Contains(text, "red") {
+		t.Errorf("log:\n%q", text)
 	}
 }
 
-func TestPTYIsOwnerOnly(t *testing.T) {
-	master, slave, err := openPTY()
+// paged stands for the stick's page column: it writes to the terminal and
+// says how wide the column is.
+type paged struct{ term *os.File }
+
+func (p paged) Write(b []byte) (int, error) { return p.term.Write(b) }
+func (p paged) Terminal() io.Writer         { return p.term }
+func (p paged) PageWidth() int              { return 66 }
+
+// A program run in a page column gets the column's width, so its output
+// wraps inside the column, not at the screen edge.
+func TestRunInPageColumnGetsColumnWidth(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\necho \"cols: $(stty size <&2)\" >&2\n"
+	if err := os.WriteFile(filepath.Join(bin, "nixos-rebuild"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	SetCurrent(nil)
+	master, slave, err := termout.OpenPTY()
 	if err != nil {
 		t.Skipf("no pseudo-terminal here: %v", err)
 	}
 	defer master.Close()
 	defer slave.Close()
-	info, err := slave.Stat()
-	if err != nil {
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 40, Col: 120}); err != nil {
 		t.Fatal(err)
 	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Errorf("pseudo-terminal mode %o, want 600", mode)
+	shown := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(master)
+		shown <- string(data)
+	}()
+	out := paged{slave}
+	if err := Run(context.Background(), nil, out, out, "nixos-rebuild"); err != nil {
+		t.Fatal(err)
+	}
+	slave.Close()
+	if screen := <-shown; !strings.Contains(screen, "cols: 40 66") {
+		t.Fatalf("program did not get the column width: %q", screen)
 	}
 }

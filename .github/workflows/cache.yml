@@ -1,7 +1,7 @@
 # Builds the packages gjallarOS patches (flake package `prebuilt`) for each
 # release tag and adds them to the signed Nix cache kept as files of the
 # `nix-cache` release, so machines download them instead of compiling for
-# hours. Setup: README "Release cache".
+# hours. Setup and layout: docs/maintainers.md "Release cache".
 name: release cache
 
 on:
@@ -12,7 +12,50 @@ permissions:
   contents: read
 
 jobs:
+  # LibreOffice and Wine compile from source for hours each. In one job they
+  # shared the runner and ran past its 6 hour limit (v2026.10.76), so each
+  # gets its own job and runner. These jobs never see the signing key: they
+  # hand their build to the build job as a run artifact, unsigned. That job
+  # signs it as it would sign its own build of the same packages from the
+  # same commit; artifacts of a run come only from that run's jobs.
+  heavy:
+    if: github.repository == 'JadeOpenServices/gjallarOS'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [libreoffice-fresh, _wine]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: ./.github/actions/release-cache-nix
+
+      - name: Build
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: nix build --print-build-logs --out-link result ".?submodules=1#$PACKAGE"
+
+      # The whole closure goes along, so the build job can add it to its
+      # store without fetching anything else.
+      - name: Export the build
+        run: |
+          nix copy --to "file://$PWD/part?compression=zstd" ./result
+          readlink result > part/out-path
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heavy-${{ matrix.package }}
+          path: part
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   build:
+    needs: heavy
     if: github.repository == 'JadeOpenServices/gjallarOS'
     runs-on: ubuntu-24.04
     # Holds NIX_SIGNING_KEY. Its rules (v* tags only, required reviewer)
@@ -24,10 +67,6 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
     steps:
-      # Room for the Nix store: the runner image ships about 14 GB free.
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -45,31 +84,27 @@ jobs:
             exit 1
           fi
 
-      # The job downloads what earlier tags already put into the cache, so a
-      # tag builds only the packages it changed instead of all of them again
-      # (that took 2.5 to 4.5 hours each). Nix accepts only files signed with
-      # the key in deployment/binary-cache.json; an empty file (forks) adds
-      # nothing.
-      - name: Read the release cache
-        id: cache
-        run: |
-          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json
-          c = json.load(open("deployment/binary-cache.json"))
-          url, key = c.get("url", ""), c.get("publicKey", "")
-          if url.startswith("https://") and key:
-              print("conf<<END")
-              print("extra-substituters = " + url)
-              print("extra-trusted-public-keys = " + key)
-              print("END")
-          EOF
+      - uses: ./.github/actions/release-cache-nix
 
-      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          extra_nix_config: ${{ steps.cache.outputs.conf }}
+          pattern: heavy-*
+          path: ${{ runner.temp }}/heavy
 
+      # The heavy jobs built these from this commit; the build below then
+      # finds them in the store instead of compiling them again.
+      - name: Add the heavy builds to the store
+        working-directory: ${{ runner.temp }}/heavy
+        run: |
+          for part in */; do
+            nix copy --no-check-sigs --from "file://$PWD/${part%/}" "$(cat "$part/out-path")"
+          done
+          rm -rf ./*
+
+      # --keep-going builds everything it can, so one run lists every broken
+      # package. Any failure still fails this step and nothing gets signed.
       - name: Build
-        run: nix build --print-build-logs --out-link result '.?submodules=1#prebuilt'
+        run: nix build --keep-going --print-build-logs --out-link result '.?submodules=1#prebuilt'
 
       - name: Sign into a file cache
         env:

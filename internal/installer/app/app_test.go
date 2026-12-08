@@ -157,11 +157,79 @@ func TestManagedPresetForcesBootRecoveryContract(t *testing.T) {
 
 func runRecovery(t *testing.T, input string, partitionable, secureBoot bool, u *config.User) string {
 	t.Helper()
+	return runRecoveryOn(t, input, partitionable, secureBoot, "", u)
+}
+
+func runRecoveryOn(t *testing.T, input string, partitionable, secureBoot bool, noRoom string, u *config.User) string {
+	t.Helper()
 	var output bytes.Buffer
-	if err := collectRecovery(context.Background(), prompt.New(strings.NewReader(input), &output), partitionable, secureBoot, u); err != nil {
+	if err := collectRecovery(context.Background(), prompt.New(strings.NewReader(input), &output), partitionable, secureBoot, noRoom, u); err != nil {
 		t.Fatalf("%v\n%s", err, output.String())
 	}
 	return output.String()
+}
+
+// Plane 415, Q259: the recovery partition comes on top of the 40 GiB
+// minimum. A smaller disk ran out of space in nixos-install (27 GiB root on
+// the 40 GiB e2e-t480 disk), so the partition is not offered there and the
+// installer says why.
+func TestRecoveryRoomNamesTheNeededDisk(t *testing.T) {
+	if why := recoveryRoom(52 << 30); why != "" {
+		t.Fatalf("52 GiB disk refused: %s", why)
+	}
+	why := recoveryRoom(40 << 30)
+	for _, want := range []string{"40.0 GiB", "12 GiB", "52 GiB", "No recovery partition"} {
+		if !strings.Contains(why, want) {
+			t.Fatalf("reason misses %q: %s", want, why)
+		}
+	}
+}
+
+func TestCollectRecoverySkipsPartitionWithoutRoom(t *testing.T) {
+	why := recoveryRoom(40 << 30)
+	for _, shim := range []bool{false, true} {
+		u := config.User{SecureBootShim: shim}
+		output := runRecoveryOn(t, "\n", true, true, why, &u)
+		if !u.RecoveryEnable || u.RecoveryPartitionEnable {
+			t.Fatalf("shim=%t: recovery=%t partition=%t", shim, u.RecoveryEnable, u.RecoveryPartitionEnable)
+		}
+		if strings.Contains(output, recoveryFull) || !strings.Contains(output, why) {
+			t.Fatalf("shim=%t: partition offered or reason missing:\n%s", shim, output)
+		}
+	}
+}
+
+// A managed machine always gets the partition; a disk without room for it
+// stops the install before any disk is touched.
+func TestManagedInstallWithoutRecoveryRoomStops(t *testing.T) {
+	why := recoveryRoom(40 << 30)
+	u := config.User{Management: config.ManagementIntent{Enable: true}}
+	var output bytes.Buffer
+	err := collectRecovery(context.Background(), prompt.New(strings.NewReader(""), &output), true, true, why, &u)
+	if err == nil || !strings.Contains(err.Error(), "managed machine") {
+		t.Fatalf("err = %v", err)
+	}
+	u = config.User{Management: config.ManagementIntent{Enable: true}, RecoveryPartitionEnable: true}
+	if err := dropRecoveryWithoutRoom(&output, &u, why); err == nil || !u.RecoveryPartitionEnable {
+		t.Fatalf("managed preset: err=%v partition=%t", err, u.RecoveryPartitionEnable)
+	}
+}
+
+// A preset that asks for the partition on a small disk loses it, with the
+// reason; on a disk with room nothing changes.
+func TestPresetRecoveryDroppedWithoutRoom(t *testing.T) {
+	why := recoveryRoom(40 << 30)
+	var output bytes.Buffer
+	u := config.User{RecoveryEnable: true, RecoveryPartitionEnable: true}
+	if err := dropRecoveryWithoutRoom(&output, &u, ""); err != nil || !u.RecoveryPartitionEnable || output.Len() != 0 {
+		t.Fatalf("disk with room: err=%v partition=%t out=%q", err, u.RecoveryPartitionEnable, output.String())
+	}
+	if err := dropRecoveryWithoutRoom(&output, &u, why); err != nil || u.RecoveryPartitionEnable || !u.RecoveryEnable {
+		t.Fatalf("small disk: err=%v recovery=%t partition=%t", err, u.RecoveryEnable, u.RecoveryPartitionEnable)
+	}
+	if !strings.Contains(output.String(), why) {
+		t.Fatalf("reason not printed: %q", output.String())
+	}
 }
 
 // On an unencrypted in-place root the partition is not offered: the
@@ -544,16 +612,42 @@ func TestDefaultDotfilesDirFollowsNewUser(t *testing.T) {
 	}
 }
 
-// Recovery through shim is not tested yet: the boot entry stays, the
-// partition is not offered (Plane 293).
+// Recovery through shim is not tested yet (Plane 293): the partition comes
+// only after an explicit yes (Jade 2026-11-22); no, or just Enter, keeps the
+// boot entry without it.
 func TestShimInstallGetsNoRecoveryPartition(t *testing.T) {
-	u := config.User{SecureBootEnable: true, SecureBootShim: true}
-	output := runRecovery(t, "\n", true, true, &u)
-	if !u.RecoveryEnable || u.RecoveryPartitionEnable {
-		t.Fatalf("recovery entry=%v partition=%v", u.RecoveryEnable, u.RecoveryPartitionEnable)
+	for _, input := range []string{"\n\n", "n\n\n"} {
+		u := config.User{SecureBootEnable: true, SecureBootShim: true}
+		output := runRecovery(t, input, true, true, &u)
+		if !u.RecoveryEnable || u.RecoveryPartitionEnable {
+			t.Fatalf("input %q: recovery entry=%v partition=%v", input, u.RecoveryEnable, u.RecoveryPartitionEnable)
+		}
+		if !strings.Contains(output, shimRecoveryPartitionQuestion) ||
+			!strings.Contains(output, shimNoRecoveryPartitionNotice) || strings.Contains(output, recoveryFull) {
+			t.Fatalf("input %q: question or shim notice missing, or partition offered:\n%s", input, output)
+		}
 	}
-	if !strings.Contains(output, shimNoRecoveryPartitionNotice) || strings.Contains(output, recoveryFull) {
-		t.Fatalf("output misses the shim notice or offers the partition:\n%s", output)
+}
+
+func TestShimInstallRecoveryPartitionAfterYes(t *testing.T) {
+	u := config.User{SecureBootEnable: true, SecureBootShim: true}
+	output := runRecovery(t, "y\n\n", true, true, &u)
+	if !u.RecoveryEnable || !u.RecoveryPartitionEnable || !freshRecoveryPartition(u) {
+		t.Fatalf("recovery entry=%v partition=%v\n%s", u.RecoveryEnable, u.RecoveryPartitionEnable, output)
+	}
+	if !strings.Contains(output, recoveryFull) || strings.Contains(output, shimNoRecoveryPartitionNotice) {
+		t.Fatalf("partition not offered after yes, or refusal still printed:\n%s", output)
+	}
+}
+
+// No question where the partition cannot exist anyway.
+func TestShimRecoveryQuestionOnlyWhenPossible(t *testing.T) {
+	for _, tc := range []struct{ partitionable, secureBoot bool }{{false, true}, {true, false}} {
+		u := config.User{SecureBootEnable: tc.secureBoot, SecureBootShim: true}
+		output := runRecovery(t, "\n", tc.partitionable, tc.secureBoot, &u)
+		if u.RecoveryPartitionEnable || strings.Contains(output, shimRecoveryPartitionQuestion) {
+			t.Fatalf("%+v: partition=%v, asked anyway:\n%s", tc, u.RecoveryPartitionEnable, output)
+		}
 	}
 }
 

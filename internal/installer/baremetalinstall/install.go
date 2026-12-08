@@ -17,11 +17,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/binarycache"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/buildlimits"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/flakesource"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/freshdiskplan"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/installlog"
 )
 
@@ -50,6 +52,9 @@ type Input struct {
 	Repo     string
 	Hostname string
 	Out      io.Writer
+	// Substitute are nix options that put a local cache before the release
+	// cache: the old disk's closure in a guided move (wiki 1133 step 12).
+	Substitute []string
 }
 
 type Result struct {
@@ -90,6 +95,14 @@ func (execRunner) Output(
 ) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
 }
+
+// NixOSInstallError is a failure of nixos-install itself, after the
+// target and the staged source passed their checks. The target is still
+// mounted as before, so nixos-install may run on it again (Plane 431).
+type NixOSInstallError struct{ Err error }
+
+func (e *NixOSInstallError) Error() string { return e.Err.Error() }
+func (e *NixOSInstallError) Unwrap() error { return e.Err }
 
 func Install(ctx context.Context, input Input) (Result, error) {
 	return install(ctx, input, execRunner{})
@@ -136,12 +149,7 @@ func install(
 	defer cleanup()
 	target = "path:" + staged + "#" + input.Hostname
 
-	fmt.Fprintf(
-		input.Out,
-		"STAGE: installing target=%s root=%s\n",
-		target,
-		targetRoot,
-	)
+	fmt.Fprintf(input.Out, "STAGE: installing gjallarOS into %s\n", targetRoot)
 
 	// --no-root-passwd ensures nixos-install never opens a password prompt or
 	// tries to move a secret through this stage. gjallarOS owns its configured
@@ -166,16 +174,21 @@ func install(
 		)
 		installArgs = append(installArgs, limits...)
 	}
+	installArgs = append(installArgs, input.Substitute...)
 	installArgs = append(installArgs, binarycache.Args(repo)...)
+	watch := &downloadWatch{out: input.Out}
 	if err := r.Run(
 		ctx,
 		nil,
-		input.Out,
-		input.Out,
+		watch,
+		watch,
 		"sudo",
 		installArgs...,
 	); err != nil {
-		return Result{}, fmt.Errorf("nixos-install failed: %w", err)
+		if host := watch.failedHost(); host != "" {
+			return Result{}, &NixOSInstallError{fmt.Errorf("nixos-install stopped because a download from %s failed (the Nix error above says why): %w", host, err)}
+		}
+		return Result{}, &NixOSInstallError{fmt.Errorf("nixos-install failed: %w", err)}
 	}
 
 	if err := verifyInstallerConfig(repo, configBefore); err != nil {
@@ -242,11 +255,9 @@ func verifySystemProfile(root string) error {
 // evaluating the gjallarOS configuration inside nixos-install was OOM-killed
 // on a 12 GiB machine. A temporary swapfile on the target avoids that. It
 // lives on the encrypted target Btrfs, so swapped pages never reach the disk
-// in clear, and is removed after the installation.
-const (
-	installSwapPath = targetRoot + "/.gjallar-install.swap"
-	installSwapSize = "8g"
-)
+// in clear, and is removed after the installation. Its size follows
+// freshdiskplan.InstallSwap, which the move's free-space plan counts too.
+const installSwapPath = targetRoot + "/.gjallar-install.swap"
 
 func enableInstallSwap(ctx context.Context, r runner, out io.Writer) (func(), error) {
 	noop := func() {}
@@ -257,21 +268,27 @@ func enableInstallSwap(ctx context.Context, r runner, out io.Writer) (func(), er
 	if strings.TrimSpace(string(active)) != "" {
 		return noop, nil
 	}
-	fstype, err := r.Output(ctx, "findmnt", "-nro", "FSTYPE", "--mountpoint", targetRoot)
+	mounted, err := r.Output(ctx, "findmnt", "-nbro", "FSTYPE,SIZE", "--mountpoint", targetRoot)
 	if err != nil {
 		return nil, fmt.Errorf("inspect target filesystem: %w", err)
 	}
-	if strings.TrimSpace(string(fstype)) != "btrfs" {
+	fields := strings.Fields(string(mounted))
+	if len(fields) != 2 || fields[0] != "btrfs" {
 		fmt.Fprintln(out, "No swap active and the target is not Btrfs; installing without temporary swap.")
 		return noop, nil
 	}
+	rootBytes, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("read target filesystem size %q: %w", fields[1], err)
+	}
+	size := fmt.Sprintf("%dg", freshdiskplan.InstallSwap(rootBytes)>>30)
 	// Cleanup must also run once an interrupt cancelled ctx.
 	cleanupCtx := context.WithoutCancel(ctx)
 	remove := func() {
 		_ = r.Run(cleanupCtx, nil, out, out, "sudo", "rm", "-f", "--", installSwapPath)
 	}
 	remove() // leftover from an interrupted attempt
-	if err := r.Run(ctx, nil, out, out, "sudo", "btrfs", "filesystem", "mkswapfile", "--size", installSwapSize, installSwapPath); err != nil {
+	if err := r.Run(ctx, nil, out, out, "sudo", "btrfs", "filesystem", "mkswapfile", "--size", size, installSwapPath); err != nil {
 		remove()
 		return nil, fmt.Errorf("create temporary installation swap: %w", err)
 	}
@@ -279,7 +296,7 @@ func enableInstallSwap(ctx context.Context, r runner, out io.Writer) (func(), er
 		remove()
 		return nil, fmt.Errorf("enable temporary installation swap: %w", err)
 	}
-	fmt.Fprintf(out, "Temporary %s swap on the encrypted target: %s\n", installSwapSize, installSwapPath)
+	fmt.Fprintf(out, "Temporary %s swap on the encrypted target: %s\n", size, installSwapPath)
 	return func() {
 		_ = r.Run(cleanupCtx, nil, out, out, "sudo", "swapoff", installSwapPath)
 		remove()

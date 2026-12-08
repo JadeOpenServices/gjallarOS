@@ -8,12 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
-var anchorName = regexp.MustCompile(`^install(\.[a-z0-9]+(-[a-z0-9]+)*){2,}$`)
+var anchorName = regexp.MustCompile(`^(install|stick|maker)(\.[a-z0-9]+(-[a-z0-9]+)*){2,}$`)
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -87,11 +88,24 @@ func TestRegistryRows(t *testing.T) {
 			t.Errorf("name %s used twice", a.Name)
 		}
 		names[a.Name] = true
-		if a.ID < 1000 || a.ID > 1999 {
-			t.Errorf("%s is outside the installer range", a.ID.Code())
+		switch {
+		case a.ID >= 1000 && a.ID <= 1999:
+			if !strings.HasPrefix(a.Name, "install.") {
+				t.Errorf("%s is in the installer range but named %s", a.ID.Code(), a.Name)
+			}
+		case a.ID >= 2000 && a.ID <= 2999:
+			if !strings.HasPrefix(a.Name, "stick.") {
+				t.Errorf("%s is in the stick range but named %s", a.ID.Code(), a.Name)
+			}
+		case a.ID >= 3000 && a.ID <= 3999:
+			if !strings.HasPrefix(a.Name, "maker.") {
+				t.Errorf("%s is in the maker range but named %s", a.ID.Code(), a.Name)
+			}
+		default:
+			t.Errorf("%s is outside the installer, stick and maker ranges", a.ID.Code())
 		}
 		if !anchorName.MatchString(a.Name) {
-			t.Errorf("%s name %q is not install.area.event", a.ID.Code(), a.Name)
+			t.Errorf("%s name %q is not install, stick or maker .area.event", a.ID.Code(), a.Name)
 		}
 		if strings.TrimSpace(a.Meaning) == "" {
 			t.Errorf("%s has no meaning", a.ID.Code())
@@ -253,5 +267,77 @@ func TestAnchorDocsAreCurrent(t *testing.T) {
 	}
 	if string(got) != want {
 		t.Error("docs/install-log-anchors.md is out of date; run GJALLAR_UPDATE_DOCS=1 go test ./internal/installer/installlog")
+	}
+}
+
+// The stick makers write their anchors from shell and PowerShell, so the
+// Go checks above do not see them. Each log line must match the registry:
+// code and name together, known fields, choice values as written there,
+// counts from a variable or a number. Every maker anchor must be written
+// by each maker it applies to.
+func TestMakerScriptAnchors(t *testing.T) {
+	windowsOnly := map[ID]bool{MakerDiskBusy: true, MakerWriteEnded: true}
+	for _, c := range []struct {
+		file, os    string
+		line, count *regexp.Regexp
+		skip        map[ID]bool
+	}{
+		{"make-stick.sh", "linux",
+			regexp.MustCompile(`log "GJA-([0-9]{4}) ([a-z0-9.-]+)((?: [a-z-]+=[^ "]+)*)"`),
+			regexp.MustCompile(`^(\$[a-z_]+|[0-9]+)$`), windowsOnly},
+		{"make-stick.ps1", "windows",
+			regexp.MustCompile(`Write-Log ['"]GJA-([0-9]{4}) ([a-z0-9.-]+)((?: [a-z-]+=[^ '"]+)*)['"]`),
+			regexp.MustCompile(`^(\$[A-Za-z]+|\$\(\$[A-Za-z]+\.Count\)|[0-9]+)$`), nil},
+	} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), "scripts", "installation", c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(raw)
+		if n, m := strings.Count(src, "GJA-"), len(c.line.FindAllString(src, -1)); n != m {
+			t.Errorf("%s: %d GJA- codes, but only %d in log lines", c.file, n, m)
+		}
+		seen := map[ID]bool{}
+		for _, m := range c.line.FindAllStringSubmatch(src, -1) {
+			n, _ := strconv.Atoi(m[1])
+			anchor, ok := Lookup(ID(n))
+			if !ok || anchor.Name != m[2] {
+				t.Errorf("%s %q: GJA-%s %s is not a registered anchor", c.file, m[0], m[1], m[2])
+				continue
+			}
+			seen[anchor.ID] = true
+			fields := strings.Fields(m[3])
+			if len(fields) != len(anchor.Fields) {
+				t.Errorf("%s %q: want %d fields", c.file, m[0], len(anchor.Fields))
+			}
+			for i, f := range fields {
+				name, value, _ := strings.Cut(f, "=")
+				if i >= len(anchor.Fields) || anchor.Fields[i].Name != name {
+					t.Errorf("%s %q: field %s is not field %d of %s", c.file, m[0], name, i+1, anchor.ID.Code())
+					continue
+				}
+				spec := anchor.Fields[i]
+				switch spec.Kind {
+				case KindCount:
+					if !c.count.MatchString(value) {
+						t.Errorf("%s %q: count %s must be a number or a variable", c.file, m[0], name)
+					}
+				case KindChoice:
+					if !slices.Contains(spec.Choices, value) {
+						t.Errorf("%s %q: %q is not a choice of %s", c.file, m[0], value, name)
+					}
+					if name == "os" && value != c.os {
+						t.Errorf("%s %q: os must be %s", c.file, m[0], c.os)
+					}
+				default:
+					t.Errorf("%s %q: the maker writes no %s fields", c.file, m[0], spec.Kind)
+				}
+			}
+		}
+		for _, a := range Registry {
+			if a.ID >= 3000 && a.ID <= 3999 && !seen[a.ID] && !c.skip[a.ID] {
+				t.Errorf("%s %s is never written by %s", a.ID.Code(), a.Name, c.file)
+			}
+		}
 	}
 }

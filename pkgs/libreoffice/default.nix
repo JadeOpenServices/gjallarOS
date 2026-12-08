@@ -291,7 +291,6 @@ stdenv.mkDerivation (finalAttrs: {
     ./dont-detect-qt-paths-from-qmake.patch
     # Revert part of https://github.com/LibreOffice/core/commit/6f60670877208612b5ea320b3677480ef6508abb that broke zlib linking
     ./readd-explicit-zlib-link.patch
-    ./26.8-add-dir-prereq.patch
   ];
 
   postPatch = ''

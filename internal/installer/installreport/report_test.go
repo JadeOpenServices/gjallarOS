@@ -92,6 +92,24 @@ func TestRenderRejectsOddFieldValues(t *testing.T) {
 	}
 }
 
+func TestRenderShowsBuildRevisions(t *testing.T) {
+	const c = "2aa66ac7dd24a0900983ccfc6841d50c5e04663d"
+	for revision, want := range map[string]string{
+		c:                     c,
+		"git:" + c:            c,
+		"git:" + c + "-dirty": c + "-dirty",
+		"nar:sha256-AAAA":     "unknown",
+		"":                    "unknown",
+		"git:" + c + "\nx":    "unknown",
+	} {
+		r := syntheticReport()
+		r.Commit = revision
+		if got := string(r.Render()); !strings.Contains(got, "gjallarOS commit:  "+want+"\n") {
+			t.Fatalf("revision %q: want commit line %q in:\n%s", revision, want, got)
+		}
+	}
+}
+
 func TestRenderIsCapped(t *testing.T) {
 	r := syntheticReport()
 	r.Error = strings.Repeat("e", 4*MaxSize)
@@ -156,6 +174,23 @@ func TestWriteNewRefusesPathNames(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(parent, "escaped.log")); !os.IsNotExist(err) {
 		t.Fatalf("a file was written outside the folder: %v", err)
+	}
+}
+
+// A folder planted at the name on a save drive (L77) is refused and left
+// as it was.
+func TestWriteNewRefusesPlantedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	name := "gjallaros-install-20261115-120000.log"
+	planted := filepath.Join(dir, name)
+	if err := os.Mkdir(planted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteNew(Destination{Dir: dir, UID: -1, GID: -1}, name, []byte("log")); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("WriteNew on a folder = %v, want refusal", err)
+	}
+	if entries, err := os.ReadDir(planted); err != nil || len(entries) != 0 {
+		t.Fatalf("planted folder changed: %v, %v", entries, err)
 	}
 }
 

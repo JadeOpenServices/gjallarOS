@@ -25,6 +25,7 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/input/xkb"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/baremetalinstall"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/bootstrap"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/calmmenu"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/checkoutowner"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/config"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/credential"
@@ -36,11 +37,13 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/firmware"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/flakesource"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/freshdiskplan"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/hardwareconfig"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/installlog"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/installreport"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/installstate"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/localgit"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/move"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/nixrender"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/oddc"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/prompt"
@@ -53,6 +56,7 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/sourcerevision"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/systemcheckout"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/targetdisk"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/termout"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/zonecity"
 	"github.com/JadeOpenServices/gjallarOS/internal/installercheck"
 )
@@ -66,8 +70,13 @@ type options struct {
 	recoveryDisk, recoveryPartition, recoverySigningKey      string
 	recoverySigningPublicKey                                 string
 	channel                                                  string
+	// move is a guided move to a new disk (move.NewDisk, move.BringOver).
+	move string
 }
 type state struct {
+	// freshUndo takes back a failed fresh install's ESP and firmware
+	// entries (Q257).
+	freshUndo                *freshUndo
 	user                     config.User
 	render                   nixrender.Settings
 	preset, existing         bool
@@ -82,8 +91,13 @@ type state struct {
 	recoverySigningKey       string
 	recoverySigningPublicKey string
 	secureBootFirmware       oddc.EffectiveSecureBootFirmwarePolicy
+	secureBootOwnership      oddc.SecureBootOwnership
 	shimFacts                *secureboot.ShimFacts
-	deviceGate               string
+	// Plane 388: shim path on firmware without a PKDefault efivar — the
+	// ODDC factory-PK facts or the unknown PK owner accepted in this run's
+	// question phase (root flow only), each bound to the PK it was for.
+	shimOwner  secureboot.ShimOwnerFacts
+	deviceGate string
 	// oddcModel is the ODDC model id once resolved, "" when none matches.
 	oddcModel string
 	// oddcChecked is true once the ODDC lookup ran, so a report about an
@@ -265,6 +279,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	f.StringVar(&opt.recoverySigningKey, "recovery-signing-key", "", "runtime path to offline Ed25519 recovery release private key")
 	f.StringVar(&opt.recoverySigningPublicKey, "recovery-signing-public-key", "", "runtime path to separately pinned Ed25519 recovery release public key")
 	f.StringVar(&opt.channel, "channel", "", "release channel the install follows: "+strings.Join(config.ReleaseChannels, ", "))
+	f.StringVar(&opt.move, "move", "", "move an installed gjallarOS to a new disk: "+move.NewDisk+" or "+move.BringOver)
 	if err := f.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -274,8 +289,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if f.NArg() != 0 {
 		return 2
 	}
+	if err := checkMoveFlags(opt); err != nil {
+		fmt.Fprintf(errOut, "ERROR: %v\n", err)
+		return 2
+	}
 	// The run's log (Plane 343) sees what the installer prints from here on.
 	// It runs last, after the report offer, so the copy holds the whole run.
+	// On the stick console every question ends a page (section 18). The
+	// page column sits under the log's writer, so the log never gets the
+	// escape codes that place the text.
+	out, errOut = prompt.Pages(out, errOut)
+	// Programs the installer starts (sbctl, age-keygen, sudo and the like)
+	// write into the same column; their output stays out of the log.
+	termout.SetOutput(out, errOut)
+	defer termout.SetOutput(nil, nil)
 	runLog, out, errOut := startInstallLog(out, errOut)
 	defer func() { runLog.finish(ctx, errOut, code) }()
 	root, err := installercheck.ResolveRepository(opt.repo)
@@ -306,7 +333,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}()
 	ui := prompt.New(in, out)
-	s := state{control: controlBinary()}
+	ui.UsePages(in)
+	s := state{control: controlBinary(), freshUndo: &freshUndo{}}
 	runLog.user = &s.user
 	// A failure from here on may become an install report the user saves
 	// (Plane 292). Failures before this point are about the checkout, not
@@ -314,7 +342,17 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	recorder := &failureRecorder{Writer: errOut}
 	errOut = recorder
 	defer func() {
-		if code == 1 && recorder.err != nil && reportAllowed(in, s.user) {
+		if code != 0 {
+			// Q257: before the log is saved, so its lines are in it.
+			s.freshUndo.run(ctx, out)
+		}
+		if code == 1 && recorder.err != nil {
+			// Plane 388 b: a failed run always leaves its error text and the
+			// redacted install log on the boot stick's GJLOGS partition,
+			// even when nobody is there to answer the report question.
+			saveFailureToBootStick(context.WithoutCancel(ctx), out, runLog, recorder.err, s.targetDisk, s.user)
+		}
+		if code == 1 && recorder.err != nil && personAtInstall(in, s.user) {
 			offerInstallReport(ctx, ui, out, reportInput{
 				reason:      installreport.ReasonFailed,
 				repo:        root,
@@ -330,12 +368,25 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}()
 	installedRoot := "/"
-	presetRoot := root
+	presetPath := filepath.Join(root, "user.config.json")
 	if opt.recovery && opt.acceptExisting {
 		installedRoot = "/mnt"
-		presetRoot = installedRoot
+		if err := importInstalledAnswers(installedRoot, presetPath, out); err != nil {
+			return fail(errOut, err)
+		}
 	}
-	presetPath := filepath.Join(presetRoot, "user.config.json")
+	var mv *moveRun
+	if opt.move != "" {
+		mv, err = startMove(ctx, ui, opt.move, presetPath, out)
+		if errors.Is(err, move.ErrStopped) {
+			fmt.Fprintln(out, "The move stopped. Nothing was changed on any disk.")
+			return 0
+		}
+		if err != nil {
+			return fail(errOut, err)
+		}
+		defer mv.end(ctx)
+	}
 	if _, err := os.Stat(presetPath); err == nil {
 		s.user, err = config.Load(presetPath)
 		if err != nil {
@@ -605,7 +656,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if resolvedDevice.ModelID == "" {
 		fmt.Fprintln(out, "ODDC canonical model: none (unsupported by ODDC; installing the hardware-neutral baseline)")
 		reportBestEffort(out)
-		if reportAllowed(in, s.user) {
+		if personAtInstall(in, s.user) {
 			offerInstallReport(ctx, ui, out, reportInput{
 				reason:      installreport.ReasonUnknown,
 				repo:        root,
@@ -668,6 +719,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	s.deviceGate = deviceGate(resolvedDevice, pinnedRelease, sourceRevision)
 
+	s.secureBootOwnership = oddc.ResolveSecureBootOwnership(resolvedDevice)
 	s.secureBootFirmware, err = oddc.ResolveSecureBootFirmwarePolicy(resolvedDevice)
 	if err != nil {
 		return fail(errOut, fmt.Errorf(
@@ -688,6 +740,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	// A fresh install picks its disk before the questions, so USB blocking
 	// knows whether the system will run from a USB drive (wiki 752 Q11).
 	freshTarget := ""
+	// recoveryNoRoom says why the chosen disk gets no recovery partition:
+	// it is too small to take one (Plane 415, Q259). Empty when it fits.
+	recoveryNoRoom := ""
 	mayInstall := !opt.noRebuild && (!s.preset || s.user.RunRebuild || opt.forceRedeploy)
 	if mayInstall && !s.existing {
 		// A first install clones this commit into the system checkout,
@@ -703,11 +758,21 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}
 	if !persistentInstalledHost && mayInstall {
-		freshTarget, err = selectFreshTargetDisk(ctx, ui, out, opt.targetDisk)
+		target, err := selectFreshTargetDisk(ctx, ui, out, opt.targetDisk)
 		if err != nil {
 			return fail(errOut, fmt.Errorf("select fresh installation target: %w", err))
 		}
+		freshTarget = target.Path
 		s.targetDisk = freshTarget
+		recoveryNoRoom = recoveryRoom(target.SizeBytes)
+		if err := mv.pickTarget(ctx, freshTarget, s.user); errors.Is(err, move.ErrStopped) {
+			fmt.Fprintln(out, "The move stopped. Nothing was changed on any disk.")
+			return 0
+		} else if err != nil {
+			return fail(errOut, err)
+		}
+	} else if mv != nil {
+		return fail(errOut, errors.New("the move needs a fresh install on a new disk, and this run would not make one"))
 	}
 	usbSystemDisk := systemDiskOnUSB(ctx, persistentInstalledHost, root, freshTarget)
 	if s.preset {
@@ -814,6 +879,24 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}
 
+	// chipUnlock: the TPM can carry the startup policy. The Startup unlock
+	// question is only asked then (Jade Q256, 2026-11-23).
+	chipUnlock := false
+	if tpmAvailable {
+		requested := s.user.LUKSTPM2Enable
+		var chipErr error
+		chipUnlock, chipErr = resolveChipUnlock(ctx, out, &s.user, diskcrypto.CheckPCRLockSupport)
+		if chipErr != nil {
+			return fail(errOut, chipErr)
+		}
+		if !chipUnlock && requested && s.preset {
+			if err := config.WriteAtomic(presetPath, s.user); err != nil {
+				return fail(errOut, fmt.Errorf("save luksTpm2Enable=false to user.config.json: %w", err))
+			}
+			fmt.Fprintln(out, "Updated user.config.json: luksTpm2Enable=false, luksTpm2Pin=false.")
+		}
+	}
+
 	// Read before any Secure Boot question: turning Secure Boot off and
 	// installing own keys both need the firmware setup. On locked firmware
 	// the only way in is shim, which must already start this system.
@@ -846,7 +929,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				s.user.SecureBootEnable = true
 				s.user.SecureBootShim = true
 				s.user.FirmwarePasswordLock = false
-				if tpmAvailable && !s.user.Management.Enable {
+				if chipUnlock && !s.user.Management.Enable {
 					if err := collectStartupUnlock(ctx, ui, diskcrypto.ModelTPMKind(), s.chassisType, s.touchscreen, &s.user); err != nil {
 						return fail(errOut, err)
 					}
@@ -903,8 +986,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			if err != nil {
 				return fail(errOut, err)
 			}
-			if err := collectStartupUnlock(ctx, ui, diskcrypto.ModelTPMKind(), s.chassisType, s.touchscreen, &s.user); err != nil {
-				return fail(errOut, err)
+			if chipUnlock {
+				if err := collectStartupUnlock(ctx, ui, diskcrypto.ModelTPMKind(), s.chassisType, s.touchscreen, &s.user); err != nil {
+					return fail(errOut, err)
+				}
 			}
 		}
 	} else if tpmAvailable &&
@@ -924,8 +1009,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				s.user.SecureBootEnable = true
 				s.user.SecureBootShim = true
 				s.user.FirmwarePasswordLock = false
-				if err := collectStartupUnlock(ctx, ui, diskcrypto.ModelTPMKind(), s.chassisType, s.touchscreen, &s.user); err != nil {
-					return fail(errOut, err)
+				if chipUnlock {
+					if err := collectStartupUnlock(ctx, ui, diskcrypto.ModelTPMKind(), s.chassisType, s.touchscreen, &s.user); err != nil {
+						return fail(errOut, err)
+					}
 				}
 			}
 		}
@@ -1040,11 +1127,37 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 	}
 
+	// Plane 388: firmware without a PKDefault efivar (e.g. T480s) cannot
+	// confirm a factory PK by comparison, so a factory PK reads as foreign.
+	// On the shim path, classify now, before any disk work: ODDC model facts
+	// may prove the factory PK, otherwise one y/N question decides.
+	// Unattended or no answer = N, refused here, not after the disk is written.
+	if s.user.SecureBootEnable && s.user.SecureBootShim {
+		insp, inspErr := secureboot.Inspect(ctx)
+		if inspErr != nil {
+			return fail(errOut, fmt.Errorf("read Secure Boot ownership: %w", inspErr))
+		}
+		started := false
+		if insp.SecureBoot {
+			if started, inspErr = secureboot.ShimStarted(); inspErr != nil {
+				return fail(errOut, fmt.Errorf("check whether shim started this system: %w", inspErr))
+			}
+		}
+		owner, err := plane388Classify(
+			ctx, ui, out, insp, s.secureBootOwnership, started,
+			s.user.UnattendedInstall || s.user.Management.Enable,
+		)
+		if err != nil {
+			return fail(errOut, err)
+		}
+		s.shimOwner = owner
+	}
+
 	// Asked only now: the recovery partition depends on the Secure Boot
 	// decision, and nothing is partitioned or shrunk without it. USB comes
 	// last in the security block, after the TPM decision.
 	if !s.preset {
-		if err := collectRecovery(ctx, ui, partitionable, s.user.SecureBootEnable, &s.user); err != nil {
+		if err := collectRecovery(ctx, ui, partitionable, s.user.SecureBootEnable, recoveryNoRoom, &s.user); err != nil {
 			return fail(errOut, err)
 		}
 		if err := collectUSBTrust(ctx, ui, resolvedDevice.ModelID != "", partitionable, tpmAvailable && !tpmSecurityOff, usbSystemDisk, running, &s.user); err != nil {
@@ -1056,6 +1169,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	} else if s.user.RecoveryPartitionEnable && s.user.SecureBootShim {
 		s.user.RecoveryPartitionEnable = false
 		fmt.Fprintln(out, shimNoRecoveryPartitionNotice)
+	} else if err := dropRecoveryWithoutRoom(out, &s.user, recoveryNoRoom); err != nil {
+		return fail(errOut, err)
 	}
 
 	if s.existing &&
@@ -1169,7 +1284,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		// Root recovery is intentionally local even on JODS-managed endpoints.
 		// Management must never remove wheel/Polkit administration before a
 		// verified local recovery credential exists.
-		path, err := controlOutput(ctx, s.control, errOut, rootPasswordArgs(persistentInstalledHost)...)
+		path, err := controlOutput(ctx, s.control, errOut, localPasswordArgs("root", persistentInstalledHost, prompt.Paged(out))...)
 		if err != nil {
 			return fail(errOut, err)
 		}
@@ -1338,7 +1453,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if installedRoot != "/" {
 			return fail(errOut, errors.New("Secure Boot through shim installs only on the running system"))
 		}
-		if err := secureboot.PrepareShim(ctx, out); err != nil {
+		if err := secureboot.PrepareShim(ctx, out, s.shimOwner); err != nil {
 			return fail(errOut, err)
 		}
 		if s.shimFacts == nil {
@@ -1352,8 +1467,16 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if err != nil {
 			return fail(errOut, fmt.Errorf("read Secure Boot state: %w", err))
 		}
-		if sbOn {
-			listed, err := secureboot.QueueShimKey(ctx, out, *s.shimFacts, "the installer")
+		if sbOn && !persistentInstalledHost {
+			// A fresh install from the installer stick: the live system
+			// keeps no answers across a restart, so the key is queued after
+			// the install (FinishFreshShim). Check now what would stop it
+			// then, before the disk changes.
+			if err := secureboot.CheckFreshShim(ctx, ui, out, *s.shimFacts); err != nil {
+				return fail(errOut, err)
+			}
+		} else if sbOn {
+			listed, err := secureboot.QueueShimKey(ctx, ui, out, *s.shimFacts, "the installer")
 			if err != nil {
 				return fail(errOut, err)
 			}
@@ -1408,6 +1531,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		)
 	}
 
+	// freshRoot is where a fresh install mounted its new root.
+	freshRoot := ""
 	if runRebuild {
 		if persistentInstalledHost {
 			maintenanceRequired := false
@@ -1669,8 +1794,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			}
 		} else {
 			targetDisk := freshTarget
+			if targetDisk == "" && mv != nil {
+				return fail(errOut, errors.New("the move has no checked new disk"))
+			}
 			if targetDisk == "" {
-				targetDisk, err = selectFreshTargetDisk(
+				target, err := selectFreshTargetDisk(
 					ctx,
 					ui,
 					out,
@@ -1684,6 +1812,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 							err,
 						),
 					)
+				}
+				targetDisk = target.Path
+				if err := dropRecoveryWithoutRoom(out, &s.user, recoveryRoom(target.SizeBytes)); err != nil {
+					return fail(errOut, err)
 				}
 			}
 			s.targetDisk = targetDisk
@@ -1707,6 +1839,9 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				freshRecoveryPartition(s.user),
 				freshPasswordFiles(s.render),
 				hostOverlayToCommit,
+				mv,
+				s.freshUndo,
+				installRetry(in, ui, out, s.user),
 				out,
 			)
 			if err != nil {
@@ -1719,9 +1854,14 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				)
 			}
 
+			// The old disk closes before the Secure Boot continuation, which
+			// may restart the machine.
+			mv.end(ctx)
 			// The Secure Boot continuation below still works on the target.
 			defer result.ReleaseTargetState()
 			runLog.target = result.MountPoint
+			runLog.bootDisk = targetDisk
+			freshRoot = result.MountPoint
 			s.recoveryPartition = result.RecoveryPartition
 		}
 	}
@@ -1738,6 +1878,21 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 		shimSBOff = !sbOn
 	}
+	freshShim := s.render.SecureBootEnable && s.render.SecureBootShim && !shimSBOff && !persistentInstalledHost
+	if !freshShim {
+		// Every path but fresh shim starts the new system as installed; a
+		// later failure must not take back a working install.
+		s.freshUndo.disarm()
+	}
+	if freshRoot != "" && !freshShim {
+		// The fresh shim path queues this with the gjallarOS key for one
+		// MokManager visit; every other fresh install queues it alone.
+		notice, err := secureboot.QueueStickDelete(ctx, ui, out)
+		if err != nil {
+			return fail(errOut, err)
+		}
+		fmt.Fprint(out, calmmenu.WrapFor(out, notice))
+	}
 	if shimSBOff {
 		installlog.Mark(installlog.SecureBootContinue, installlog.Choice("path", "shim-sb-off"))
 		// The rest of the switch runs from gjallarOS itself; until Secure
@@ -1746,6 +1901,29 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			return fail(errOut, err)
 		}
 		fmt.Fprintln(out, "Restarting into gjallarOS through shim. Then run gjallarctl secure-boot setup in a terminal: it puts the gjallarOS key into shim's list.")
+		if err := runLog.restart(ctx, errOut, false); err != nil {
+			return fail(errOut, fmt.Errorf("restart: %w", err))
+		}
+		return 0
+	} else if freshShim {
+		installlog.Mark(installlog.SecureBootContinue, installlog.Choice("path", "shim-fresh"))
+		if freshRoot == "" {
+			return fail(errOut, errors.New("Secure Boot through shim: no new system was installed in this run"))
+		}
+		// The verifier exists only in the target's store.
+		if _, err := secureboot.FinishFreshShim(ctx, ui, out, *s.shimFacts, []string{
+			"nixos-enter", "--root", freshRoot, "--",
+			"/nix/var/nix/profiles/system/sw/bin/gjallar-verify-secure-boot-artifacts",
+		}); err != nil {
+			return fail(errOut, err)
+		}
+		// The gjallarOS key waits for MokManager: shim can start the new
+		// system after the next restart.
+		s.freshUndo.disarm()
+		if err := armSecureBootResume(ctx, out); err != nil {
+			return fail(errOut, err)
+		}
+		fmt.Fprintln(out, "Restarting into MokManager...")
 		if err := runLog.restart(ctx, errOut, false); err != nil {
 			return fail(errOut, fmt.Errorf("restart: %w", err))
 		}
@@ -2209,8 +2387,58 @@ func collectInteractive(ctx context.Context, ui prompt.UI, root string, managedB
 const noRecoveryPartitionNotice = "No recovery partition: it needs gjallarOS Secure Boot, which is off for this install. The disk is not shrunk."
 
 // shimNoRecoveryPartitionNotice: starting recovery through shim is not
-// tested yet (Plane 293).
+// tested yet (Plane 293). Said when there is nobody to ask (managed,
+// answers file) or the answer was no.
 const shimNoRecoveryPartitionNotice = "No recovery partition: starting recovery through shim is not tested yet. The disk is not shrunk."
+
+// shimRecoveryPartitionQuestion (Jade 2026-11-22) lets the user take the
+// untested recovery partition on the shim path. The recovery image is
+// signed with the same gjallarOS key that goes into shim's MOK list and
+// starts from the systemd-boot menu shim loads, so shim checks it like the
+// installed system; only that start has not been tried yet.
+const shimRecoveryPartitionQuestion = "The recovery partition has not been tested through shim yet.\n" +
+	"It is signed with the same gjallarOS key as the system and shim checks it the same way, but nobody has started it this way so far.\n" +
+	"It needs its own space on the disk. If it does not start later, the installed system still starts as usual.\n" +
+	"Add the recovery partition anyway?"
+
+// recoveryRoom says why a fresh disk of diskBytes gets no recovery
+// partition, or "" when it takes one (Plane 415, Q259). The partition comes
+// on top of the 40 GiB minimum, so the system keeps the room it needs to
+// install and update.
+func recoveryRoom(diskBytes uint64) string {
+	if freshdiskplan.RecoveryFits(diskBytes) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"No recovery partition: this disk has %s. The recovery partition takes %d GiB, which leaves %s for the system, and the system needs %s to install and update. A disk of at least %d GiB gets the recovery partition.",
+		targetdisk.SizeText(diskBytes),
+		freshdiskplan.RecoveryBytes>>30,
+		targetdisk.SizeText(freshdiskplan.RootBytes(diskBytes, true)),
+		targetdisk.SizeText(freshdiskplan.RootBytes(freshdiskplan.MinimumDiskBytes, false)),
+		freshdiskplan.MinimumRecoveryDiskBytes>>30,
+	)
+}
+
+// managedRecoveryNoRoom refuses a managed install on a disk too small for
+// the recovery partition, which a managed machine always gets.
+func managedRecoveryNoRoom(why string) error {
+	return fmt.Errorf("a managed machine always gets the recovery partition, and this disk is too small for it. %s Nothing was changed", why)
+}
+
+// dropRecoveryWithoutRoom turns the recovery partition off, with the reason,
+// when the disk has no room for it (why != ""). A managed machine always gets
+// the partition, so there it stops instead.
+func dropRecoveryWithoutRoom(out io.Writer, u *config.User, why string) error {
+	if why == "" || !u.RecoveryPartitionEnable {
+		return nil
+	}
+	if u.Management.Enable {
+		return managedRecoveryNoRoom(why)
+	}
+	u.RecoveryPartitionEnable = false
+	fmt.Fprintln(out, why)
+	return nil
+}
 
 // freshRecoveryPartition says whether a fresh disk gets a recovery partition. The
 // boot entry alone needs no partition; the partition comes only with
@@ -2231,18 +2459,27 @@ const (
 // Secure Boot with its own keys and a root on encrypted Btrfs; without them
 // the choice says why and leaves the partition out. A managed machine is
 // not asked: it always gets the boot entry, and the partition where it can.
-func collectRecovery(ctx context.Context, ui prompt.UI, partitionable, secureBoot bool, u *config.User) error {
-	partition := secureBoot && !u.SecureBootShim && partitionable
+func collectRecovery(ctx context.Context, ui prompt.UI, partitionable, secureBoot bool, noRoom string, u *config.User) error {
+	fits := noRoom == ""
+	partition := secureBoot && !u.SecureBootShim && partitionable && fits
+	// Shim path: the partition is possible but untested, so it waits for an
+	// explicit yes below. A managed machine has nobody to ask and keeps none.
+	shimAsk := secureBoot && u.SecureBootShim && partitionable && fits && !u.Management.Enable
 	why := ""
 	switch {
 	case !secureBoot:
 		why = noRecoveryPartitionNotice
-	case u.SecureBootShim:
+	case !fits:
+		why = noRoom
+	case u.SecureBootShim && !shimAsk:
 		why = shimNoRecoveryPartitionNotice
 	case !partitionable:
 		why = "No recovery partition: this root is not on encrypted Btrfs, which the recovery partition needs."
 	}
 	if u.Management.Enable {
+		if secureBoot && !u.SecureBootShim && partitionable && !fits {
+			return managedRecoveryNoRoom(noRoom)
+		}
 		u.RecoveryEnable, u.RecoveryPartitionEnable = true, partition
 		fmt.Fprintln(ui.Out, "Recovery: a managed machine always gets the trusted gjallarOS recovery/JODS boot entry.")
 		if why != "" {
@@ -2253,6 +2490,18 @@ func collectRecovery(ctx context.Context, ui prompt.UI, partitionable, secureBoo
 	fmt.Fprintln(ui.Out, "Recovery: a trusted gjallarOS recovery/JODS boot entry, and a recovery partition that keeps working when the system does not start.")
 	if why != "" {
 		fmt.Fprintln(ui.Out, why)
+	}
+	if shimAsk {
+		yes, err := ui.Confirm(ctx, shimRecoveryPartitionQuestion, false)
+		if err != nil {
+			return err
+		}
+		if yes {
+			partition = true
+			fmt.Fprintln(ui.Out, "Recorded for this run: recovery partition through shim, untested, accepted.")
+		} else {
+			fmt.Fprintln(ui.Out, shimNoRecoveryPartitionNotice)
+		}
 	}
 	options := []string{recoveryEntryOnly, recoveryNone}
 	def := recoveryEntryOnly
@@ -2971,16 +3220,23 @@ func provisionRecoveryPartition(ctx context.Context, root string, s state) error
 		}
 		s.recoveryPartition = found
 	}
-	// The recovery configuration imports untracked generated/state.nix, so a
-	// git+file build never evaluates; build from the staged source as
-	// deploy.Apply does. That also works when installer-resume.service runs
+	// The recovery image reads the untracked keyboard file written into the
+	// stage below, so a git+file build would miss it; build from the staged
+	// source as deploy.Apply does. That also works when installer-resume.service runs
 	// as root, where Nix refuses the user-owned Git repository (e2e-full,
 	// 2026-10-05).
+	keyboard, err := recoveryKeyboardFor(s.user.KeyboardLayout, s.user.KeyboardVariant)
+	if err != nil {
+		return fmt.Errorf("build recovery image: %w", err)
+	}
 	source, err := flakesource.Stage(root, "")
 	if err != nil {
 		return fmt.Errorf("build recovery image: %w", err)
 	}
 	defer source.Close()
+	if err := writeRecoveryKeyboard(source.Dir, keyboard); err != nil {
+		return fmt.Errorf("build recovery image: %w", err)
+	}
 	storePath, err := buildStaged(ctx, source, "gjallar-recovery-iso")
 	if err != nil {
 		return fmt.Errorf("build recovery image: %w", err)
@@ -3067,13 +3323,13 @@ func buildShimFacts(ctx context.Context, root string) (secureboot.ShimFacts, err
 // through every compile and ran a 4 GiB machine out of memory.
 func buildStaged(ctx context.Context, source flakesource.Source, attr string) (string, error) {
 	eval := exec.CommandContext(ctx, "nix", "eval", "--raw", source.Ref(attr)+".drvPath")
-	eval.Stderr = os.Stderr
+	_, eval.Stderr = termout.Output()
 	drv, err := eval.Output()
 	if err != nil {
 		return "", err
 	}
 	cmd := exec.CommandContext(ctx, "nix", "build", strings.TrimSpace(string(drv))+"^*", "--no-link", "--print-out-paths")
-	cmd.Stderr = os.Stderr
+	_, cmd.Stderr = termout.Output()
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -3189,22 +3445,10 @@ func controlAttached(ctx context.Context, binary string, args ...string) error {
 func attached(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return termout.Attach(cmd)
 }
 func privilegedFileExists(ctx context.Context, path string) bool {
 	return exec.CommandContext(ctx, "sudo", "test", "-s", path).Run() == nil
-}
-
-// rootPasswordArgs applies a new root hash to the live account on an installed
-// host: root already exists there, and mutable NixOS users keep their old hash.
-func rootPasswordArgs(persistentInstalledHost bool) []string {
-	args := []string{"installer", "local-password", "--username", "root", "--apply"}
-	if persistentInstalledHost {
-		args = append(args, "--apply-account")
-	}
-	return args
 }
 
 // ensureUserPassword gives the desktop account a password: the greeter, sudo
@@ -3229,7 +3473,7 @@ func (s *state) ensureUserPassword(ctx context.Context, persistentInstalledHost 
 		fmt.Fprintf(out, "Existing password for %s retained.\n", username)
 		return nil
 	}
-	path, err := controlOutput(ctx, s.control, errOut, userPasswordArgs(username, persistentInstalledHost && exists)...)
+	path, err := controlOutput(ctx, s.control, errOut, localPasswordArgs(username, persistentInstalledHost && exists, prompt.Paged(out))...)
 	if err != nil {
 		return err
 	}
@@ -3241,10 +3485,17 @@ func (s *state) ensureUserPassword(ctx context.Context, persistentInstalledHost 
 	return nil
 }
 
-func userPasswordArgs(username string, applyAccount bool) []string {
+// localPasswordArgs asks gjallarctl for a password hash. applyAccount also
+// sets a new hash on the live account: on an installed host the account
+// already exists, and mutable NixOS users keep their old hash. In page mode
+// the prompts go in the page column, as the installer's own text does.
+func localPasswordArgs(username string, applyAccount, paged bool) []string {
 	args := []string{"installer", "local-password", "--username", username, "--apply"}
 	if applyAccount {
 		args = append(args, "--apply-account")
+	}
+	if paged {
+		args = append(args, "--page-column")
 	}
 	return args
 }

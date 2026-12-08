@@ -72,23 +72,193 @@ It installs from a USB stick or on an existing NixOS. The main differences:
 This installs gjallarOS on a whole disk. Everything on that disk is
 replaced, and nothing from the stick stays on the machine.
 
-1. Download the NixOS minimal ISO for 64-bit Intel/AMD from
-   [nixos.org/download](https://nixos.org/download) and compare it with
-   the SHA-256 checksum listed there
-2. Write the ISO to the stick with an image writer. GNOME Disks
-   ("Restore Disk Image"), KDE ISO Image Writer, Fedora Media Writer,
-   balenaEtcher, Raspberry Pi Imager ("Use custom") and `dd` all do
-   this. Copying the file onto the stick does not make it bootable
-3. Switch Secure Boot off in the firmware settings for now. The
-   installer can switch it back on later
-   (see [Secure Boot](#secure-boot))
-4. Start the machine from the stick. The boot menu key is often F12,
-   F10 or Esc. Ethernet connects by itself, and `nmtui` sets up Wi-Fi
-5. Run the command above and answer the questions. The installer asks
+1. Make the stick with the gjallarOS maker. On Linux:
+
+   ```bash
+   curl -fsSL https://github.com/JadeOpenServices/gjallarOS/releases/latest/download/make-stick.sh | bash
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://github.com/JadeOpenServices/gjallarOS/releases/latest/download/make-stick.ps1 | iex
+   ```
+
+   The maker first shows its release key fingerprint. Type `yes` only if
+   it matches the one under [Release key fingerprint](#release-key-fingerprint).
+   It then downloads the stick image, checks its signature, asks which
+   stick to erase, writes the image and reads it back
+2. Keep the stick plugged in until the maker says it is done
+3. Start the machine from the stick. The boot menu key is often F12,
+   F10 or Esc. Keep only this one gjallarOS stick plugged in; with two,
+   the stick stops and asks you to take one out
+4. With Secure Boot on, the first start from a new stick shows a blue
+   "Verification failed" box once. Press Enter on OK, then press any key
+   within 10 seconds to open the key screen (MokManager). If you miss
+   it, start from the stick again. Pick Enroll hash from disk, then
+   EFIBOOT and `gjallarOS-enroll.efi`, Continue, Yes and Reboot.
+   The stick starts after that. The installer removes this entry again
+   at the end. The full walk-through, also for machines whose firmware
+   setup you cannot open, is under
+   [Locked BIOS? No problem](#locked-bios-no-problem)
+5. The stick asks for the keyboard layout and checks the network: a
+   cable connects by itself, Wi-Fi is picked from a list
+6. Pick Install gjallarOS and answer the questions. The installer asks
    twice before it erases the disk you pick
-6. Save the recovery key it shows somewhere off this machine. It opens
+7. Save the recovery key it shows somewhere off this machine. It opens
    the disk if the PIN or the security chip ever fails
-7. Shut down, take the stick out and start from the disk
+8. Restart when the installer asks. The machine starts the new system
+   even with the stick still in; take the stick out now. With Secure
+   Boot on, the blue screen comes once more: follow the steps the
+   installer showed, with the one-time password you chose there
+
+#### Locked BIOS? No problem
+
+A used laptop or one from work often has a firmware setup (BIOS) password
+nobody knows, with Secure Boot on and only Microsoft's keys. You can still
+install gjallarOS with Secure Boot on. You confirm two things on a blue key
+screen (MokManager), once on the first start from the stick and once after
+the install. You never need the firmware password and never turn Secure
+Boot off.
+
+You need:
+
+- the gjallarOS stick from step 1 above
+- a boot menu that still opens (often F12, F10 or Esc). If the password
+  also locks the boot menu, the machine cannot start from a stick; ask
+  whoever set the password
+- a keyboard: MokManager has no touch or mouse support
+
+First start from the stick:
+
+1. Start the machine from the stick through the boot menu
+2. A blue box says "Verification failed". Press Enter on OK
+
+   <img src="docs/screenshots/mok-1-verification-failed.webp" alt="MokManager: Verification failed, OK button" width="480">
+
+3. The screen says "Press any key to perform MOK management". Press a key
+   within 10 seconds. If you miss it, the machine restarts; start from the
+   stick again
+
+   <img src="docs/screenshots/mok-2-press-any-key.webp" alt="MokManager: Press any key to perform MOK management, booting in 9 seconds" width="480">
+
+4. Pick Enroll hash from disk
+
+   <img src="docs/screenshots/mok-3-enroll-hash.webp" alt="MokManager menu with Enroll hash from disk selected" width="480">
+
+5. Pick EFIBOOT (the stick), then `gjallarOS-enroll.efi` (the line below
+   `EFI/`). It is the stick's own start file; you trust this one file,
+   nothing else
+
+   <img src="docs/screenshots/mok-4-efiboot.webp" alt="Select Binary: EFIBOOT" width="480">
+
+   <img src="docs/screenshots/mok-5-enroll-file.webp" alt="Select Binary: gjallarOS-enroll.efi selected below EFI/" width="480">
+
+6. Pick Continue (below View key 0), then Yes at "Enroll the key(s)?"
+
+   <img src="docs/screenshots/mok-6-continue.webp" alt="Enroll MOK: Continue selected" width="480">
+
+   <img src="docs/screenshots/mok-7-yes.webp" alt="Enroll the key(s)? Yes selected" width="480">
+
+7. Pick Reboot. The stick now starts without the blue box and asks for
+   the keyboard layout
+
+   <img src="docs/screenshots/mok-8-reboot.webp" alt="MokManager menu with Reboot selected" width="480">
+
+Install:
+
+8. Pick Install gjallarOS and answer the questions as usual. When it asks
+   whether the firmware setup (BIOS) is locked with a password you do not
+   know, answer `y`; it then installs through shim
+9. Some firmware does not keep a factory copy of its owner key (the
+   ThinkPad T480s, for example). What happens then depends on what ODDC
+   knows about the model:
+   - ODDC knows its factory key, the key matches and the shim path is
+     tested on the model: no question
+   - the key matches, but the shim path is not tested on the model yet:
+     the installer says so and asks "Continue with the gjallarOS shim
+     now?"
+   - ODDC knows the factory keys and this one is not among them: the
+     installer says the key is NOT the factory key and asks the same
+     question. If the computer belongs to a company or you did not set the
+     keys yourself, say no
+   - ODDC does not know the model: the installer says the owner is
+     unknown and asks the same question
+
+   `y` goes on. `N` (the default) stops before anything is written. An
+   unattended install takes no answer, so it stops at any of these
+   questions
+10. At the end the installer asks for a one-time password and lists what
+    to pick on the blue screen after the restart. Write the list down
+
+After the install:
+
+11. Restart and take the stick out. The blue key screen comes once more:
+    pick Enroll MOK, View key 0, Continue, Yes, and type the one-time
+    password. Pick Delete MOK the same way if the installer listed it;
+    that removes the stick's entry from step 5. Then Reboot
+12. gjallarOS starts with Secure Boot on. If you missed the blue screen,
+    start the stick again and pick Queue the key again in its menu
+
+What this path does not have yet:
+
+- The recovery partition is not tested through shim yet. The installer
+  asks before it adds one (default no); without it, repairs start from the
+  USB stick. An unattended install or an answers file never adds it
+- An unattended install (preset answers, nobody at the keyboard) stops at
+  step 9 on such firmware until ODDC knows the model
+- Repairing an existing gjallarOS from recovery media (keeping the system
+  on the disk) stops on such firmware. A fresh install from the stick works
+- The firmware keys stay as they are. `gjallarctl secure-boot setup
+  --own-keys` needs the firmware setup and an ODDC Secure Boot setup for
+  the model
+
+#### Release key fingerprint
+
+The maker checks the stick image against the gjallarOS release key. Before
+it downloads anything, it shows the fingerprint of that key:
+
+```text
+Release key fingerprint (SHA-256):
+  4842 E541 75E8 F9F0 0D3D 37B0 0DC2 8CC6
+  B1D8 ACDB A690 5A22 4C40 AB76 40A7 8A86
+```
+
+If the maker shows other numbers, type nothing but Enter and get the maker
+again from this page. This check finds an old copy of the maker or one
+built with another key. It cannot find a maker that someone changed: a
+changed maker can show the right fingerprint and skip every check after
+it. To rule that out, download the maker first, compare its SHA-256 with
+the value below, and only then run it.
+
+| Maker | SHA-256 of the current release |
+| --- | --- |
+| `make-stick.sh` | dba705f0110e3056235168f5fb2069be90317eaa14f590571b0bdcca682df7b5 |
+| `make-stick.ps1` | 616ef343cc1b5c9293abb29ff999a24f0d1468cbb699b8755f8ab94617931e11 |
+
+On Linux:
+
+```bash
+curl -fsSLO https://github.com/JadeOpenServices/gjallarOS/releases/latest/download/make-stick.sh
+sha256sum make-stick.sh
+bash make-stick.sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+Invoke-WebRequest https://github.com/JadeOpenServices/gjallarOS/releases/latest/download/make-stick.ps1 -OutFile make-stick.ps1
+Get-FileHash make-stick.ps1
+powershell -ExecutionPolicy Bypass -File make-stick.ps1
+```
+
+Run the last line only when the hash matches the table.
+
+The makers take the newest release. `--release vYYYY.MM.N` (Linux) or
+`-Release vYYYY.MM.N` (Windows) picks an older one. A maker never writes
+a release older than the oldest one still safe to use, which each release
+names and the computer remembers. An image more than 90 days old asks
+before it is written.
 
 ### On an existing NixOS
 
@@ -115,7 +285,7 @@ terminal.
 | Region | Timezone, language and keyboard layout, picked from lists; a new install starts from what the live session uses |
 | You | Username, password, hostname |
 | Management | Whether JODS manages this machine (only offered with TPM2 and Secure Boot) |
-| Disk (USB stick) | Which disk to erase |
+| Disk (USB stick) | Which disk to erase (at least 40 GiB) |
 | Printing | Printers and scanners: off, plugged into this computer, or also on the local network |
 | Security | Secure Boot, how the disk unlocks (TPM2 alone or with a PIN, both add a recovery key), recovery (boot entry and partition, boot entry only, or none; the partition needs Secure Boot), USB devices (off, review new devices, or review and block unknown devices; a new install offers review) |
 
@@ -125,6 +295,14 @@ skips this step; on the installed system `fwupdmgr update` installs them. USB de
 days without use; Settings changes that. A managed machine always gets recovery. At the end the installer
 shows every answer once and asks "Install now?"; Enter means no, and
 nothing is written or installed.
+
+A new install needs a disk of at least 40 GiB. The recovery partition
+takes another 12 GiB, so it needs a disk of at least 52 GiB. On a smaller
+disk the installer does not offer it, says why, and offers recovery as a
+boot entry only. A managed machine always gets the partition, so it needs
+the 52 GiB disk; on a smaller one the install stops before any disk is
+changed. A preset that asks for the partition on a smaller disk loses it,
+with the same reason shown.
 
 The installer does not ask about apps. A new install gets the default
 apps from the catalogue, Tailscale with no home network set, and Firefox
@@ -583,6 +761,20 @@ The recovery partition shows up in the same menu as "gjallarOS recovery
 removable-media path, so firmware that ignores the boot order still starts
 gjallarOS. If the ESP itself is broken, boot the recovery ISO from USB.
 
+The recovery partition is not encrypted, so it holds no answers from the
+install: no names, host, email or network settings, only the keyboard
+layout. A reinstall from recovery reads the answers from
+`/etc/gjallar/system/user.config.json` on the installed disk after you
+unlock it, and asks for them when that file is missing.
+
+Only root can read the ESP (`/boot`) and the recovery partition. vfat
+has no file owners, so the installer mounts both with
+`fmask=0077,dmask=0077` and the installed system keeps those options.
+Installs made with v2026.10.69 or older still mount the recovery
+partition readable for every local user. It holds only the signed
+recovery images, and only root can write to it. `/boot` is root-only on
+every install through `system/hardware/boot.nix`.
+
 > [!NOTE]
 > The installed system does not carry the installer. `gjallar-installer` and
 > `gjallar-recovery-maintenance` (package `pkgs/gjallar-installer`) can
@@ -640,6 +832,35 @@ partition (`EFI/nixos`, `EFI/BOOT`, `EFI/systemd`, `EFI/Linux`). Unsigned files
 in other folders, such as another system's boot loader, only give a warning:
 they stay where they are, and the firmware and shim decide whether they start.
 
+The gjallarOS installer stick also starts through shim; shim's list holds
+the hash of its boot file. A new install from the stick with Secure Boot on
+does steps 1 and 2 in one go: right before the restart it queues the
+gjallarOS key and the removal of the stick's entry, both with the same
+one-time password. MokManager then offers Enroll MOK and Delete MOK, and
+the installer lists what to pick. After that visit the stick no longer
+starts under Secure Boot on this machine. If the visit is missed, start the
+stick again and pick Queue the key again in its menu. With own keys or Secure Boot off, the
+installer queues only the removal and says so in its summary.
+
+Some firmware does not say which Secure Boot owner key it shipped with (no
+factory copy to compare against), so the installer cannot tell the maker's
+keys from keys someone else set, such as a company. Unless ODDC knows the
+model's factory key, the installer asks once, before anything is written:
+continue with the gjallarOS shim now, or stop and wait until ODDC knows
+this model. The default is no. An unattended install has nobody to answer,
+so on such firmware it stops before the disk is touched; it goes through
+once ODDC knows the model.
+
+The gjallarOS shim carries two Microsoft signatures: the UEFI CA 2011 one
+first, then the UEFI CA 2023 one. Firmware that trusts only the 2023 CA
+starts it when it checks every signature, as EDK2-based firmware does.
+Firmware that reads only the first signature refuses it. The installer stick
+starts through the same shim, so on such a machine the stick does not start
+and nothing is written. Many Secured-core PCs ship with the Microsoft
+third-party CA switched off and refuse the shim as well: switch on "Allow
+Microsoft 3rd Party UEFI CA" (the name differs by maker) in the firmware
+setup first.
+
 `gjallarctl secure-boot setup --own-keys` replaces the firmware keys with
 gjallarOS keys instead. It needs an ODDC Secure Boot setup for the model. The
 command also takes this path on its own when the firmware is already in Setup
@@ -668,6 +889,56 @@ gjallarctl secure-boot update-dbx
 The new list takes effect at the next restart. With TPM disk unlock, the TPM
 accepts the current and the new state until then, so a rebuild in between
 still unlocks.
+
+### Disk unlock by the security chip
+
+Chip unlock binds the disk key to a startup policy that `systemd-pcrlock`
+keeps in the TPM. That policy needs the TPM command `PolicyAuthorizeNV`.
+Some older chips lack it, such as the one in a ThinkPad T480s; there
+`systemd-pcrlock is-supported` answers `obsolete`. The installer asks the
+chip before the disk is touched. When the answer is anything but `yes`, it
+says why, keeps the disk encrypted and leaves chip unlock and the PIN off:
+every start asks for the disk passphrase, and the recovery key works as
+well. Secure Boot, shim included, is not affected. A managed install, or
+an unattended one whose answers ask for chip unlock, stops instead.
+
+A firmware update from the maker may add the command. For the T480s,
+Lenovo ships firmware 7.85.4555.0 for its Infineon chip through the
+Microsoft Update Catalog ("ThinkPad T480S IFX TPM Firmware"). Version 7.85
+follows TPM specification 1.38, which has the command; the 7.63 line does
+not. The update runs only from Windows, and the move from 7.63 to 7.85
+clears the chip, so everything stored in it is lost, BitLocker keys
+included. gjallarOS does not install chip firmware. The system checks the
+chip at every start, and `gjallarctl luks chip` switches chip unlock on once
+the chip passes; it refuses while the check still fails. Until then the
+security status does not offer chip unlock for the disk, and
+`gjallarctl luks status` prints the reason from the start-up check.
+
+On a new install, the firmware boot entry for the new disk is written only
+after the chip step has worked. If the install fails after the disk was
+partitioned, the installer removes the firmware boot entries that point at
+the new EFI system partition and clears that partition, so the next start
+does not land in a half-installed system. The rest of the disk keeps what
+was written until the next install.
+
+### Disk key check at start
+
+A new install records a check value for the encrypted system disk in
+`generated/root-key-check.json`. At every start, once the disk is open,
+systemd checks the disk's key against that value. If they differ, the start
+stops there and nothing on the disk runs. The value is not the key and
+cannot open the disk. It stays on the machine.
+
+The PIN, the security chip and the recovery key all open the same key, so
+they all pass the check. Installs made before this check have no value and
+start as before; installing again adds it.
+
+Changing the disk's key itself, for example with `cryptsetup reencrypt`,
+makes the stored value wrong, and the next start stops. gjallarOS has no
+command that changes the key or writes a new value. If you change the key
+by hand anyway, first remove `generated/root-key-check.json` from
+`/etc/gjallar/system` and rebuild with `gjallarctl rebuild`. The check is
+then off until the next install.
 
 ### USB trust
 
@@ -707,6 +978,12 @@ days before a device expires, a notice offers to renew it. Built-in devices
 never expire. Without a built-in USB keyboard, the keyboard and mouse used last
 never expire either. `gjallarctl settings` turns it on or shortens it at once;
 turning it off (`0`) or lengthening it waits out the security delay.
+
+With enforcement on, USB devices you approved stay connected when USBGuard is
+slow to answer, for example while the system disk stalls. New devices stay
+blocked meanwhile. Removing an approval and expiry wait until USBGuard answers
+again. If USBGuard restarts, or the signed trust data fails its check, every
+USB device is blocked until the broker has checked again.
 
 With enforcement on, approving a USB device does not open its storage. Every
 stick, memory card, disc and disk, a disk in a dock or enclosure included,
@@ -790,10 +1067,18 @@ when you click the shield again (`gjallarctl vpn resume`). While paused, the
 network sees where apps connect. `gjallarctl vpn status` shows the block or
 the pause.
 
-LAN access stays on while an exit node is active so captive portals and
-printers keep working. DNS then goes to the exit node, so a home router's
-filtering also applies away from home unless the tailnet's admin console
-overrides DNS. `gjallarctl vpn status` shows the current decision.
+On an untrusted network the local network is not reachable while the exit
+node is on: everything goes through the tunnel, printers and the Wi-Fi's own
+sign-in page included. For a sign-in page, pause the VPN as above or use
+another network such as a phone hotspot. On a trusted network only private
+subnets stay outside the tunnel: IPv4 inside 10.0.0.0/8, 172.16.0.0/12 or
+192.168.0.0/16 at /16 or narrower, and IPv6 unique local addresses at /48 or
+narrower. Any other subnet the network hands out gets no bypass, so it goes
+through the tunnel whenever an exit node is on; `gjallarctl vpn status` names
+it in a warning. DNS goes to the exit node, so
+a home router's filtering also applies away from home unless the tailnet's
+admin console overrides DNS. `gjallarctl vpn status` shows the current
+decision.
 
 <details>
 <summary><b>Change trust at runtime</b></summary>

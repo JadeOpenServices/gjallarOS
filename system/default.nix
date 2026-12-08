@@ -29,6 +29,7 @@
     ./security/local-hardening.nix
     ./security/console-lockdown.nix
     ./security/disk-unlock.nix
+    (lib.modules.importApply ./security/root-key-check.nix ../generated/root-key-check.json)
     ./security/touch-unlock.nix
     ./security/keyring.nix
     ./security/security-notice.nix
@@ -36,6 +37,9 @@
     ./maintenance/storage.nix
     ./maintenance/installer-resume.nix
     ./maintenance/binary-cache.nix
+    # Large cache downloads survive broken connections; what the fix does
+    # and when to drop it: system/fixes/nix-download-retry.
+    ./fixes/nix-download-retry
     ./services/printing.nix
     ./services/removable-media.nix
     ./services/settings-service.nix

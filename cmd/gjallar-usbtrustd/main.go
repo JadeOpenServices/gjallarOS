@@ -180,7 +180,9 @@ func run(
 			requestCtx, cancel := context.WithTimeout(loopCtx, cfg.requestTimeout)
 			if err := control.Reconcile(requestCtx); err != nil {
 				fmt.Fprintf(stderr, "WARN: USB trust reconciliation: %v\n", err)
-				if control.EnforcementEnabled() {
+				// A device list that cannot be read is no reason to cut
+				// approved devices; the controller says when that is safe.
+				if control.EnforcementEnabled() && !errors.Is(err, controller.ErrHeld) {
 					// Use a fresh timeout so a failed verification cannot exhaust
 					// the time available to revoke previous authorizations.
 					blockCtx, blockCancel := context.WithTimeout(loopCtx, cfg.requestTimeout)
@@ -426,6 +428,7 @@ func buildReader(
 			Runner: usbguardsource.ExecRunner{},
 			Binary: cfg.usbguardBinary,
 		},
+		Instance: usbguardsource.Instance{Link: usbguardsource.InvocationLink},
 		Trust: readmodel.NewVerifiedTrustSource(
 			cfg.stateDir,
 			signer,

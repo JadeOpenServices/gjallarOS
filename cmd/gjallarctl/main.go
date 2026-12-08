@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	osuser "os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +41,7 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/ai/research"
 	"github.com/JadeOpenServices/gjallarOS/internal/input/xkb"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/bootstrap"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/calmmenu"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/checkoutowner"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/config"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/credential"
@@ -135,6 +137,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runTPM2Reenroll(args[1:], stderr)
 	case "luks":
 		return runLUKSLifecycle(args[1:], stdout, stderr)
+	case "move":
+		return runMove(args[1:], stdout, stderr)
 	case "vpn":
 		return runVPN(args[1:], stdout, stderr)
 	case "addons":
@@ -336,6 +340,10 @@ func runTPM2(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "luks_tpm2_enable=false\n[NOTE] No TPM2 device detected; startup keeps asking for the recovery key or passphrase.")
 		return 0
 	}
+	if note := tpm2ChipNote(context.Background(), diskcrypto.CheckPCRLockSupport); note != "" {
+		fmt.Fprintln(stdout, "luks_tpm2_enable=false\n[NOTE] "+note)
+		return 0
+	}
 	// Only the LUKS device under / counts. Other LUKS disks (an old swap
 	// partition, a USB stick) are not the system disk and must not block
 	// the check (locked laptop, 2026-11-15).
@@ -361,12 +369,30 @@ func runTPM2(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// tpm2ChipNote is empty when the chip supports the startup policy, and
+// otherwise says why chip unlock stays off. A chip without
+// PolicyAuthorizeNV makes make-policy refuse after the boot entry was
+// written (friend's T480s, .68, 2026-11-22); an unknown answer counts as
+// unsupported.
+func tpm2ChipNote(ctx context.Context, check func(context.Context) (diskcrypto.PCRLockSupport, error)) string {
+	support, err := check(ctx)
+	if err == nil && support == diskcrypto.PCRLockSupported {
+		return ""
+	}
+	reason := support.Describe()
+	if err != nil {
+		reason = "the security chip could not be checked (" + err.Error() + ")"
+	}
+	return "TPM2 unlock stays off: " + reason + ". Startup keeps asking for the passphrase or recovery key."
+}
+
 func runLocalPassword(args []string, stdout, stderr io.Writer) int {
 	f := flag.NewFlagSet("gjallarctl installer local-password", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	username := f.String("username", "", "local username")
 	apply := f.Bool("apply", false, "prompt and store a missing password hash")
 	applyAccount := f.Bool("apply-account", false, "also set a newly stored hash on the existing account")
+	pageColumn := f.Bool("page-column", false, "write the prompts in the installer's page column (stick console)")
 	if err := f.Parse(args); err != nil || f.NArg() != 0 {
 		return 2
 	}
@@ -375,8 +401,8 @@ func runLocalPassword(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
-	fmt.Fprintf(stdout, "PLAN: reuse %s when present; otherwise prompt on /dev/tty, hash, and install mode 0600\n", target)
 	if !*apply {
+		fmt.Fprintf(stdout, "PLAN: reuse %s when present; otherwise prompt on /dev/tty, hash, and install mode 0600\n", target)
 		return 0
 	}
 	if credential.Exists(context.Background(), target) {
@@ -392,14 +418,20 @@ func runLocalPassword(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, target)
 		return 0
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	term, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: local password requires a terminal: %v\n", err)
 		return 1
 	}
-	defer tty.Close()
-	fmt.Fprintf(tty, "Set a password for %s (terminal only).\n", *username)
-	password, err := credential.ReadConfirmedPassword(tty, tty, *username)
+	defer term.Close()
+	// The prompts are not secret; the password is read from the terminal
+	// with echo off either way.
+	var prompts io.Writer = term
+	if *pageColumn {
+		prompts = calmmenu.NewColumn(term, tty.Size(term))
+	}
+	fmt.Fprintf(prompts, "Set a password for %s (terminal only).\n", *username)
+	password, err := credential.ReadConfirmedPassword(term, prompts, *username)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
@@ -1921,6 +1953,7 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "       gjallarctl preset {validate|get|list|bool} --config PATH [--key NAME]")
 	fmt.Fprintln(out, "       gjallarctl tpm2 reenroll")
 	fmt.Fprintln(out, "       gjallarctl luks {status|recovery-key|pin [--remove]|setup|remind [--open|--refresh]}")
+	fmt.Fprintln(out, "       gjallarctl move prepare              (check the recovery key and PIN before moving to a new computer)")
 	fmt.Fprintln(out, "       gjallarctl vpn status")
 	fmt.Fprintln(out, "       gjallarctl network [summary|interfaces|sockets|dns NAME|route IP|tools]")
 	fmt.Fprintln(out, "       gjallarctl register-key [https://LINK]")
@@ -2024,6 +2057,19 @@ func rebuildCheckout(repo string, opts rebuildOptions, stdout, stderr io.Writer)
 	hardwareUpdate, channel, switchNow := opts.hardwareUpdate, opts.channel, opts.switchNow
 	update, rebuildArgs := opts.update, opts.rebuildArgs
 
+	// Ctrl+C reaches this side through sudo (Plane 312), a closed terminal
+	// as SIGHUP. The step that runs finishes, and the rebuild stops before
+	// the next one; a build is stopped at once, an activation never.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopSignals()
+	cancelled := func() bool {
+		if ctx.Err() == nil {
+			return false
+		}
+		fmt.Fprintln(stderr, "[gjallarOS] Rebuild cancelled; nothing rebuilt")
+		return true
+	}
+
 	// The channel pull below follows the configuration, so the grant is
 	// checked before anything is fetched (Plane 283).
 	user, err := config.Load(filepath.Join(repo, "user.config.json"))
@@ -2038,6 +2084,9 @@ func rebuildCheckout(repo string, opts rebuildOptions, stdout, stderr io.Writer)
 	if update {
 		if code := pullCheckout(repo, stdout, stderr); code != 0 {
 			return code
+		}
+		if cancelled() {
+			return 130
 		}
 	}
 
@@ -2055,6 +2104,9 @@ func rebuildCheckout(repo string, opts rebuildOptions, stdout, stderr io.Writer)
 		if switchNow == "0" {
 			fmt.Fprintln(stdout, "[gjallarOS] oddc pin updated, not switched (--switch 0). Apply with: gjallarctl rebuild")
 			return 0
+		}
+		if cancelled() {
+			return 130
 		}
 	}
 
@@ -2218,12 +2270,21 @@ func rebuildCheckout(repo string, opts rebuildOptions, stdout, stderr io.Writer)
 		fmt.Fprintln(stdout, "[gjallarOS] Recovery entry: the rebuilt system starts with the next boot")
 	}
 
+	if cancelled() {
+		return 130
+	}
 	var status int
+	var activated bool
 	if debug {
 		fmt.Fprintf(stdout, "Rebuilding NixOS for %s\n[gjallarOS] Flake: %s#%s\n\n", host, repo, host)
-		status = plan.run(context.Background(), stdout, stderr)
+		status, activated = plan.run(ctx, stdout, stderr)
 	} else {
-		status = runRebuildQuiet(stdout, stderr, host, messages, started, plan)
+		status, activated = runRebuildQuiet(ctx, stdout, stderr, host, messages, started, plan)
+	}
+	if status == 0 && ctx.Err() != nil {
+		// Cancelled while the new system was switched in.
+		fmt.Fprintln(stderr, "[gjallarOS] Cancelled during the switch, which always runs to the end; old generations kept")
+		cleanup = false
 	}
 	if status == 0 && cleanup {
 		if cleanupStatus := runCleanupOld(nil, stdout, stderr); cleanupStatus != 0 {
@@ -2234,14 +2295,30 @@ func rebuildCheckout(repo string, opts rebuildOptions, stdout, stderr io.Writer)
 		}
 	}
 	elapsed := int(time.Since(started).Round(time.Second) / time.Second)
-	if status == 130 {
-		fmt.Fprintf(stderr, "\n⏱ %02d:%02d  ✗ Rebuild cancelled.\n", elapsed/60, elapsed%60)
-	} else if status == 0 {
-		fmt.Fprintf(stdout, "\n⏱ %02d:%02d  ✓ Rebuild completed successfully.\n", elapsed/60, elapsed%60)
-	} else {
-		fmt.Fprintf(stderr, "\n⏱ %02d:%02d  ✗ Rebuild failed.\n", elapsed/60, elapsed%60)
+	out := stderr
+	if status == 0 {
+		out = stdout
 	}
+	fmt.Fprintf(out, "\n⏱ %02d:%02d  %s\n", elapsed/60, elapsed%60, rebuildResult(status, activated))
 	return status
+}
+
+// rebuildResult is the last line of a rebuild. A switch that activated the
+// new system and then reported failed units is not "Rebuild failed": the
+// new generation runs, only the cleanup of old generations was skipped
+// (Plane 333). The wrapper also takes no snapshot for it, as for any status
+// other than 0.
+func rebuildResult(status int, activated bool) string {
+	switch {
+	case status == 0:
+		return "✓ Rebuild completed successfully."
+	case status == 130:
+		return "✗ Rebuild cancelled."
+	case activated && status == rebuildSwitchWarning:
+		return "⚠ Switched to the new system, but the switch reported errors (see above). Old generations were kept."
+	default:
+		return "✗ Rebuild failed."
+	}
 }
 
 // oddcOverrideRevision returns the commit a `--override-input oddc <ref>`
@@ -2362,28 +2439,47 @@ func newRebuildPlan(
 	return plan
 }
 
-func (p rebuildPlan) run(ctx context.Context, stdout, stderr io.Writer) int {
+// rebuildSwitchWarning is the exit status of switch-to-configuration when it
+// activated the new system but a unit failed to start, stop, reload or
+// restart, or the user units could not be reloaded
+// (nixpkgs switch-to-configuration-ng). Exit 2 means the activation script
+// itself failed and stays "Rebuild failed".
+const rebuildSwitchWarning = 4
+
+// run evaluates, builds and switches in the system. activated reports
+// whether the switch ran, so a status of rebuildSwitchWarning can be told
+// apart from a failed evaluation or build that happened to exit 4.
+// A cancelled ctx stops the evaluation or the build, and nothing after it
+// runs (status 130). The switch itself is never stopped: halfway through,
+// services of both generations would run side by side.
+func (p rebuildPlan) run(ctx context.Context, stdout, stderr io.Writer) (status int, activated bool) {
+	if ctx.Err() != nil {
+		return 130, false
+	}
 	var drv bytes.Buffer
 	if status := runPrivilegedCommand(ctx, &drv, stderr, p.eval...); status != 0 {
-		return status
+		return status, false
 	}
 	drvPath := strings.TrimSpace(drv.String())
 	if !strings.HasPrefix(drvPath, "/nix/store/") || !strings.HasSuffix(drvPath, ".drv") {
 		fmt.Fprintf(stderr, "ERROR: evaluation printed no derivation: %q\n", drvPath)
-		return 1
+		return 1, false
 	}
 
 	var built bytes.Buffer
 	if status := runPrivilegedCommand(ctx, &built, stderr, slices.Concat(p.build, []string{drvPath + "^out"})...); status != 0 {
-		return status
+		return status, false
 	}
 	system := strings.TrimSpace(built.String())
 	if !strings.HasPrefix(system, "/nix/store/") || strings.ContainsAny(system, " \n") {
 		fmt.Fprintf(stderr, "ERROR: build printed no single system path: %q\n", system)
-		return 1
+		return 1, false
+	}
+	if ctx.Err() != nil {
+		return 130, false
 	}
 
-	return runPrivilegedCommand(ctx, stdout, stderr, slices.Concat(p.activate, []string{"--store-path", system})...)
+	return runPrivilegedCommand(context.WithoutCancel(ctx), stdout, stderr, slices.Concat(p.activate, []string{"--store-path", system})...), true
 }
 
 // pullCheckout brings the checkout up to date before the rebuild. It
@@ -2402,25 +2498,25 @@ func pullCheckout(repo string, stdout, stderr io.Writer) int {
 	channel := user.Channel()
 	upstream := "refs/remotes/origin/" + channel
 	git := func(args ...string) int {
-		return runCommand(context.Background(), stdout, stderr, "git", append([]string{"-C", repo}, args...)...)
+		return runCmd(context.Background(), stdout, stderr, systemcheckout.GitCommand(context.Background(), repo, args...))
 	}
 	failed := func(what string) int {
 		fmt.Fprintf(stderr, "[gjallarOS] Error: %s in %s failed; nothing rebuilt\n", what, repo)
 		return 1
 	}
 	isAncestor := func(a, b string) bool {
-		return exec.Command("git", "-C", repo, "merge-base", "--is-ancestor", a, b).Run() == nil
+		return systemcheckout.GitCommand(context.Background(), repo, "merge-base", "--is-ancestor", a, b).Run() == nil
 	}
 
 	before := gitHead(repo)
 	if git("fetch", "--quiet", "--prune", "origin") != 0 {
 		return failed("git fetch origin")
 	}
-	if exec.Command("git", "-C", repo, "rev-parse", "--verify", "--quiet", upstream).Run() != nil {
-		fmt.Fprintf(stderr, "[gjallarOS] Error: origin has no %s branch for releaseChannel %q; nothing rebuilt\n", channel, channel)
+	if systemcheckout.GitCommand(context.Background(), repo, "rev-parse", "--verify", "--quiet", upstream).Run() != nil {
+		fmt.Fprintf(stderr, "[gjallarOS] Error: origin has no %s branch (%s) for releaseChannel %q; nothing rebuilt\n", channel, upstream, channel)
 		return 1
 	}
-	out, err := exec.Command("git", "-C", repo, "symbolic-ref", "--quiet", "--short", "HEAD").Output()
+	out, err := systemcheckout.GitCommand(context.Background(), repo, "symbolic-ref", "--quiet", "--short", "HEAD").Output()
 	if err != nil {
 		fmt.Fprintf(stderr, "[gjallarOS] Error: %s is not on a branch; check out %s first; nothing rebuilt\n", repo, channel)
 		return 1
@@ -2437,7 +2533,9 @@ func pullCheckout(repo string, stdout, stderr io.Writer) int {
 		if git("checkout", "--quiet", "--no-track", "-B", channel) != 0 {
 			return failed("git checkout -B " + channel)
 		}
-		if git("branch", "--quiet", "--set-upstream-to=origin/"+channel, channel) != 0 {
+		// The full name: an old branch called origin/<channel> would win
+		// the short one (L140).
+		if git("branch", "--quiet", "--set-upstream-to="+upstream, channel) != 0 {
 			return failed("git branch --set-upstream-to=origin/" + channel)
 		}
 		// The old branch points at HEAD, so deleting it loses no commit,
@@ -2546,7 +2644,7 @@ the system checkout.
 }
 
 func gitHead(repo string) string {
-	out, err := exec.Command("git", "-C", repo, "rev-parse", "--short", "HEAD").Output()
+	out, err := systemcheckout.GitCommand(context.Background(), repo, "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return "unknown"
 	}
@@ -2769,11 +2867,11 @@ func runHelpme(args []string, stdout, stderr io.Writer) int {
 	return runCommand(context.Background(), stdout, stderr, "yad", yad...)
 }
 
-func runRebuildQuiet(stdout, stderr io.Writer, host string, messages []string, started time.Time, plan rebuildPlan) int {
+func runRebuildQuiet(ctx context.Context, stdout, stderr io.Writer, host string, messages []string, started time.Time, plan rebuildPlan) (int, bool) {
 	log, err := os.CreateTemp("", "gjallar-rebuild-*.log")
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: create rebuild log: %v\n", err)
-		return 1
+		return 1, false
 	}
 	keepLog := false
 	defer func() {
@@ -2820,10 +2918,8 @@ func runRebuildQuiet(stdout, stderr io.Writer, host string, messages []string, s
 		fmt.Fprintf(stdout, "Rebuilding NixOS for %s\n", host)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	status := plan.run(ctx, log, log)
+	status, activated := plan.run(ctx, log, log)
 	cancelled := ctx.Err() != nil
-	cancel()
 	if interactive {
 		close(stop)
 		ui.Wait()
@@ -2869,8 +2965,54 @@ func runRebuildQuiet(stdout, stderr io.Writer, host string, messages []string, s
 			fmt.Fprintf(stderr, "[rebuild] No network: %s\n", networkError)
 			fmt.Fprintln(stderr, "[rebuild] Check the connection (Wi-Fi, DHCP lease, VPN, router) and run gjallarctl rebuild again.")
 		}
+		if activated && status == rebuildSwitchWarning {
+			for _, unit := range rebuildFailedUnits(log) {
+				fmt.Fprintf(stderr, "[rebuild] Failed to start: %s (details: journalctl -b -u %s)\n", unit, unit)
+			}
+		}
 	}
-	return status
+	return status, activated
+}
+
+// rebuildFailedUnitsPrefix starts the line switch-to-configuration prints
+// for units that failed while it activated the new system.
+const rebuildFailedUnitsPrefix = "warning: the following units failed:"
+
+// systemdUnitName matches a unit name as systemd writes it (escaped
+// characters as \xNN). Anything else in that line is left out, so no
+// terminal control text from the log reaches the hint.
+var systemdUnitName = regexp.MustCompile(`^[A-Za-z0-9:_.@\\-]+\.(service|socket|target|mount|automount|swap|timer|path|slice|scope|device)$`)
+
+// rebuildFailedUnits returns the units switch-to-configuration named as
+// failed, once each. Mixed into the rest of the switch output, the line was
+// easy to miss, and "Rebuild failed" read as if nothing had changed
+// (T480s, systemd-tpm2-setup in TPM lockout, Plane 333).
+func rebuildFailedUnits(log io.ReadSeeker) []string {
+	if _, err := log.Seek(0, io.SeekStart); err != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var units []string
+	scanner := bufio.NewScanner(log)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(scanner.Text()), rebuildFailedUnitsPrefix)
+		if !ok {
+			continue
+		}
+		for _, unit := range strings.Split(rest, ",") {
+			unit = strings.TrimSpace(unit)
+			if !systemdUnitName.MatchString(unit) {
+				continue
+			}
+			if _, ok := seen[unit]; ok {
+				continue
+			}
+			seen[unit] = struct{}{}
+			units = append(units, unit)
+		}
+	}
+	return units
 }
 
 // rebuildNetworkErrorMarkers are curl and git messages for a host that
@@ -3016,15 +3158,7 @@ func runPrivilegedCommand(
 		return status
 	}
 
-	sudoArgs := append([]string{"-n"}, args...)
-
-	return runCommand(
-		ctx,
-		stdout,
-		stderr,
-		"sudo",
-		sudoArgs...,
-	)
+	return runForegroundCommand(stdout, stderr, "sudo", append([]string{"-n"}, args...)...)
 }
 
 func shellJoin(args []string) string {
@@ -3318,10 +3452,42 @@ func reportAuthentication(tty io.Writer, status int) int {
 	return status
 }
 
+// runForegroundCommand runs a command that runs something as root (sudo,
+// su) and waits for it. Ctrl+C belongs to that root command (Plane 312), so
+// the command stays in this process group, the terminal's foreground job.
+// sudo then reads the key and passes it to the root command's pseudo-terminal
+// (use_pty); a command on the terminal itself, like su's, gets it directly.
+// This process gets SIGINT and SIGQUIT only in the second case and must not
+// die of them while root still runs, so it catches and drops them until the
+// command returns. Notify, not Ignore: an ignored signal stays ignored in the
+// child.
+// There is no context: stopping sudo from here would orphan the root
+// command, while the key reaches it through the terminal.
+func runForegroundCommand(stdout, stderr io.Writer, name string, args ...string) int {
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt, syscall.SIGQUIT)
+	defer signal.Stop(interrupts)
+
+	cmd := exec.Command(name, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
+	return commandExitStatus(cmd, cmd.Run(), stderr)
+}
+
 func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) int {
-	cmd := exec.CommandContext(ctx, name, args...)
+	return runCmd(ctx, stdout, stderr, exec.CommandContext(ctx, name, args...))
+}
+
+// runCmd runs cmd with the terminal's stdin in its own process group; ctx
+// must be the context cmd was made with.
+func runCmd(ctx context.Context, stdout, stderr io.Writer, cmd *exec.Cmd) int {
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = stdout, stderr, os.Stdin
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cmd.Cancel != nil {
+		// CommandContext would SIGKILL the command alone. nix stops its
+		// builders when it gets SIGTERM; killed, it leaves them running.
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+		cmd.WaitDelay = time.Minute
+	}
 	err := cmd.Run()
 	if err == nil {
 		return 0
@@ -3330,10 +3496,23 @@ func runCommand(ctx context.Context, stdout, stderr io.Writer, name string, args
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		return 130
 	}
+	return commandExitStatus(cmd, err, stderr)
+}
+
+// commandExitStatus turns the error of cmd.Run into an exit status the way
+// a shell does: 128 + the signal for a command killed by a signal (130 after
+// Ctrl+C), where ExitCode gives -1.
+func commandExitStatus(cmd *exec.Cmd, err error, stderr io.Writer) int {
+	if err == nil {
+		return 0
+	}
 	if exit, ok := err.(*exec.ExitError); ok {
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal())
+		}
 		return exit.ExitCode()
 	}
-	fmt.Fprintf(stderr, "ERROR: %s: %v\n", name, err)
+	fmt.Fprintf(stderr, "ERROR: %s: %v\n", filepath.Base(cmd.Path), err)
 	return 1
 }
 

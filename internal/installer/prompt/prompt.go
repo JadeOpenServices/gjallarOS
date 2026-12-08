@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/calmmenu"
 	"github.com/JadeOpenServices/gjallarOS/internal/tty"
 )
 
@@ -21,6 +24,15 @@ type UI struct {
 	Reader *bufio.Reader
 	Out    io.Writer
 	GTK    bool
+	// Wrap breaks long questions at the calm menu's width, unless Out
+	// wraps them itself (calmmenu.WrapFor). The stick console sets it;
+	// desktop tools keep plain lines.
+	Wrap bool
+	// Flush, when set, runs before each answer is read: page mode drops
+	// keys typed while no question was up (UsePages). reset also starts
+	// the Reader again; it is false while a read left by a question given
+	// up on still owns the Reader.
+	Flush func(reset bool)
 }
 
 func zenityCommand(ctx context.Context, args ...string) *exec.Cmd {
@@ -51,6 +63,22 @@ func zenityCommand(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 var geteuid = os.Geteuid
+
+// gtkMarkup escapes text for zenity --question and --list. zenity 4.2.2
+// runs that --text through g_strcompress (backslash escapes) and then shows
+// it as Pango markup (msg.c, tree.c). Disk models and partition labels come
+// from the disk itself, so a label like "<span size='99999'>" must show as
+// typed, not change the dialog.
+func gtkMarkup(s string) string {
+	return strings.ReplaceAll(html.EscapeString(s), `\`, `\\`)
+}
+
+// gtkMnemonic escapes text for zenity --entry, which runs --text through
+// g_strcompress and shows it as a label with a mnemonic (entry.c): no
+// markup, but "_" marks a shortcut key.
+func gtkMnemonic(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "_", "__")
+}
 
 func gtkAvailable() bool {
 	_, err := exec.LookPath("zenity")
@@ -123,7 +151,7 @@ func New(in io.Reader, out io.Writer) UI {
 		gtk = gtkAvailable()
 	}
 
-	return UI{bufio.NewReader(in), out, gtk}
+	return UI{Reader: bufio.NewReader(in), Out: out, GTK: gtk}
 }
 
 func (u UI) secureTextDialog(
@@ -207,7 +235,7 @@ func (u UI) Confirm(ctx context.Context, message string, defaultYes bool) (bool,
 		args := []string{
 			"--question",
 			"--title=gjallarOS installer",
-			"--text=" + message,
+			"--text=" + gtkMarkup(message),
 			"--width=" + strconv.Itoa(width),
 			"--ok-label=Yes",
 			"--cancel-label=No",
@@ -225,7 +253,11 @@ func (u UI) Confirm(ctx context.Context, message string, defaultYes bool) (bool,
 	if defaultYes {
 		suffix = " [Y/n] "
 	}
-	fmt.Fprint(u.Out, message+suffix)
+	question := message + suffix
+	if u.Wrap {
+		question = calmmenu.WrapFor(u.Out, strings.TrimSuffix(question, " ")) + " "
+	}
+	fmt.Fprint(u.Out, question)
 	line, err := u.readLine(ctx)
 	if err != nil {
 		return false, err
@@ -291,6 +323,11 @@ Do not continue until you have saved both.
 		fmt.Fprintln(out)
 		fmt.Fprintln(out, text)
 		fmt.Fprintln(out)
+		// The next answer keeps the screen: the confirmation question
+		// shows under the material, not on a new page.
+		if p := pagerOf(u.Out); p != nil {
+			p.showedSecret()
+		}
 		return nil
 	}
 	return u.secureTextDialog(
@@ -306,7 +343,8 @@ Do not continue until you have saved both.
 // stdout to the journal, which kept the Secure Boot recovery passphrase
 // (e2e-full, 2026-10-05). The secret then goes to the controlling terminal
 // only, or nowhere. A writer that logs (the install log) is skipped: the
-// secret goes to the terminal behind it and never into the log.
+// secret goes to the terminal behind it and never into the log. In page
+// mode it goes in the page column, written straight to that terminal.
 func (u UI) secretOut() (io.Writer, func(), error) {
 	out := terminal(u.Out)
 	file, ok := out.(*os.File)
@@ -314,6 +352,9 @@ func (u UI) secretOut() (io.Writer, func(), error) {
 		return out, func() {}, nil
 	}
 	if tty.Is(file) {
+		if pagerOf(u.Out) != nil {
+			return calmmenu.NewColumn(file, tty.Size(file)), func() {}, nil
+		}
 		return out, func() {}, nil
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0)
@@ -503,7 +544,7 @@ func (u UI) Exact(ctx context.Context, label, expected string) error {
 			ctx,
 			"--entry",
 			"--title=gjallarOS installer",
-			"--text="+label,
+			"--text="+gtkMnemonic(label),
 		).Output()
 		if err != nil {
 			return ErrCancelled
@@ -534,33 +575,101 @@ func (u UI) readLine(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	type result struct {
-		line string
-		err  error
+	done := takeAbandoned(u.Reader)
+	if done != nil && u.Flush != nil {
+		select {
+		case r := <-done:
+			if r.err != nil {
+				return "", r.err
+			}
+			// A line typed while no question was up: dropped, as Flush
+			// drops it.
+			done = nil
+		default:
+		}
 	}
-	done := make(chan result, 1)
-	go func() {
-		line, err := u.Reader.ReadString('\n')
-		done <- result{line, err}
-	}()
+	switch {
+	case done == nil:
+		if u.Flush != nil {
+			u.Flush(true)
+		}
+		done = make(chan lineResult, 1)
+		go func() {
+			line, err := u.Reader.ReadString('\n')
+			done <- lineResult{line, err}
+		}()
+	case u.Flush != nil:
+		// A read left by a question given up on still owns the Reader:
+		// this question takes its line. Keys typed without Enter while no
+		// question was up are dropped, but the Reader is not reset under
+		// that read. A whole line it already got was dropped above.
+		u.Flush(false)
+	}
 	select {
 	case r := <-done:
+		// In page mode the answer ends the page; what comes next starts
+		// a new one.
+		if p := pagerOf(u.Out); p != nil && r.err == nil {
+			p.page()
+		}
 		return r.line, r.err
 	case <-ctx.Done():
+		leaveAbandoned(u.Reader, done)
 		fmt.Fprintln(u.Out)
 		return "", ctx.Err()
 	}
 }
 
+type lineResult struct {
+	line string
+	err  error
+}
+
+// abandoned holds, per Reader, the read of a question given up on. Only
+// one read may use a Reader at a time.
+var abandoned = struct {
+	sync.Mutex
+	reads map[*bufio.Reader]chan lineResult
+}{reads: map[*bufio.Reader]chan lineResult{}}
+
+func leaveAbandoned(r *bufio.Reader, done chan lineResult) {
+	abandoned.Lock()
+	abandoned.reads[r] = done
+	abandoned.Unlock()
+}
+
+func takeAbandoned(r *bufio.Reader) chan lineResult {
+	abandoned.Lock()
+	defer abandoned.Unlock()
+	done := abandoned.reads[r]
+	delete(abandoned.reads, r)
+	return done
+}
+
+// Line reads one answer for a question the caller drew itself, such as a
+// full-screen menu, without spaces around it.
+func (u UI) Line(ctx context.Context) (string, error) {
+	line, err := u.readLine(ctx)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
 func (u UI) Value(ctx context.Context, label, def string) (string, error) {
 	if u.GTK {
-		out, err := zenityCommand(ctx, "--entry", "--title=gjallarOS installer", "--text="+label, "--entry-text="+def).Output()
+		out, err := zenityCommand(ctx, "--entry", "--title=gjallarOS installer", "--text="+gtkMnemonic(label), "--entry-text="+def).Output()
 		if err != nil {
 			return "", ErrCancelled
 		}
 		return strings.TrimSpace(string(out)), nil
 	}
-	fmt.Fprintf(u.Out, "%s [%s]: ", label, def)
+	if def == "" {
+		// No default: "[]" read like an empty answer was expected.
+		fmt.Fprintf(u.Out, "%s: ", label)
+	} else {
+		fmt.Fprintf(u.Out, "%s [%s]: ", label, def)
+	}
 	line, err := u.readLine(ctx)
 	if err != nil {
 		return "", err
@@ -583,7 +692,7 @@ func (u UI) Example(ctx context.Context, label, example string, required bool) (
 	for {
 		var line string
 		if u.GTK {
-			out, err := zenityCommand(ctx, "--entry", "--title=gjallarOS installer", "--text="+text).Output()
+			out, err := zenityCommand(ctx, "--entry", "--title=gjallarOS installer", "--text="+gtkMnemonic(text)).Output()
 			if err != nil {
 				return "", ErrCancelled
 			}
@@ -611,7 +720,7 @@ func (u UI) Choice(ctx context.Context, label, def string, options []string) (st
 		return "", fmt.Errorf("no options for %s", label)
 	}
 	if u.GTK {
-		args := []string{"--list", "--radiolist", "--title=gjallarOS installer", "--text=" + label, "--column=Selected", "--column=Value"}
+		args := []string{"--list", "--radiolist", "--title=gjallarOS installer", "--text=" + gtkMarkup(label), "--column=Selected", "--column=Value"}
 		for _, v := range options {
 			args = append(args, strconv.FormatBool(v == def), v)
 		}
@@ -625,9 +734,12 @@ func (u UI) Choice(ctx context.Context, label, def string, options []string) (st
 		}
 		return value, nil
 	}
-	for i, v := range options {
-		fmt.Fprintf(u.Out, "  %d) %s\n", i+1, v)
+	list := func() {
+		for i, v := range options {
+			fmt.Fprintf(u.Out, "  %d) %s\n", i+1, v)
+		}
 	}
+	list()
 	for {
 		value, err := u.Value(ctx, label, def)
 		if err != nil {
@@ -638,15 +750,39 @@ func (u UI) Choice(ctx context.Context, label, def string, options []string) (st
 				return value, nil
 			}
 		}
+		for _, candidate := range options {
+			if strings.EqualFold(value, candidate) {
+				return candidate, nil
+			}
+		}
 		if n, e := strconv.Atoi(value); e == nil && n > 0 && n <= len(options) {
 			return options[n-1], nil
 		}
-		fmt.Fprintln(u.Out, "Choose one listed value.")
+		// Show the list again: an answer such as "yes" means the person
+		// did not see it, or did not read it as the only answers (442).
+		fmt.Fprintf(u.Out, "Choose one listed value: type its number (1 to %d) or its name.\n", len(options))
+		list()
 	}
 }
 
-// pickShown caps how many matches Pick lists at once.
-const pickShown = 20
+// Matches is what Pick finds for value: the option equal to it, the
+// first one equal to it when case is ignored, or else every option that
+// contains it.
+func Matches(options []string, value string) []string {
+	var matches []string
+	for _, candidate := range options {
+		if candidate == value || strings.EqualFold(candidate, value) {
+			return []string{candidate}
+		}
+		if strings.Contains(strings.ToLower(candidate), strings.ToLower(value)) {
+			matches = append(matches, candidate)
+		}
+	}
+	return matches
+}
+
+// PickShown caps how many matches Pick lists at once.
+const PickShown = 20
 
 // Pick chooses one value from a long list, such as all timezones. In the
 // terminal, Enter takes def, an exact name is taken as typed, and any
@@ -668,20 +804,10 @@ func (u UI) Pick(ctx context.Context, label, def string, options []string) (stri
 		if n, e := strconv.Atoi(value); e == nil && n > 0 && n <= len(shown) {
 			return shown[n-1], nil
 		}
-		matches := []string{}
-		for _, candidate := range options {
-			if candidate == value {
-				return candidate, nil
-			}
-			if strings.EqualFold(candidate, value) {
-				matches = []string{candidate}
-				break
-			}
-			if strings.Contains(strings.ToLower(candidate), strings.ToLower(value)) {
-				matches = append(matches, candidate)
-			}
-		}
+		matches := Matches(options, value)
 		switch {
+		case len(matches) == 1 && matches[0] == value:
+			return value, nil
 		case len(matches) == 1:
 			fmt.Fprintf(u.Out, "Using %s.\n", matches[0])
 			return matches[0], nil
@@ -690,8 +816,8 @@ func (u UI) Pick(ctx context.Context, label, def string, options []string) (stri
 			fmt.Fprintf(u.Out, "Nothing matches %q. Type part of a name, such as a city or country code.\n", value)
 		default:
 			shown = matches
-			if len(shown) > pickShown {
-				shown = shown[:pickShown]
+			if len(shown) > PickShown {
+				shown = shown[:PickShown]
 			}
 			for i, v := range shown {
 				fmt.Fprintf(u.Out, "  %d) %s\n", i+1, v)

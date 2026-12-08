@@ -258,10 +258,13 @@ func TestApplyExitNodeOnlyChangesOnDifference(t *testing.T) {
 		return nil, nil
 	}}
 	tn, _ := parseTailnet([]byte(`{"BackendState":"Running","Peer":{"k":{"HostName":"home-router","ExitNode":true}}}`))
-	if changed, _ := s.ApplyExitNode(context.Background(), tn, "home-router"); changed || len(calls) != 0 {
-		t.Fatalf("unchanged exit node was set again: %v", calls)
+	// The same exit node only gets LAN access turned off again, which
+	// older versions turned on and tailscaled keeps.
+	if changed, err := s.ApplyExitNode(context.Background(), tn, "home-router"); changed || err != nil || len(calls) != 1 ||
+		!slices.Equal(calls[0], []string{"tailscale", "set", "--exit-node-allow-lan-access=false"}) {
+		t.Fatalf("unchanged exit node: changed=%v err=%v calls=%v", changed, err, calls)
 	}
-	if changed, _ := s.ApplyExitNode(context.Background(), tn, ""); !changed || !slices.Equal(calls[0], []string{"tailscale", "set", "--exit-node="}) {
+	if changed, _ := s.ApplyExitNode(context.Background(), tn, ""); !changed || !slices.Equal(calls[1], []string{"tailscale", "set", "--exit-node="}) {
 		t.Fatalf("calls = %v", calls)
 	}
 }
@@ -296,7 +299,7 @@ func TestApplyExitNodeUsesTailscaleAddress(t *testing.T) {
 	}}
 	tn, _ := parseTailnet([]byte(`{"BackendState":"Running","Peer":{"k":{"HostName":"OpenWrt","DNSName":"openwrt.tail1.ts.net.","TailscaleIPs":["100.64.0.1","fd7a::1"]}}}`))
 	if changed, err := s.ApplyExitNode(context.Background(), tn, "OpenWrt"); !changed || err != nil ||
-		!slices.Equal(calls[0], []string{"tailscale", "set", "--exit-node=100.64.0.1", "--exit-node-allow-lan-access=true"}) {
+		!slices.Equal(calls[0], []string{"tailscale", "set", "--exit-node=100.64.0.1", "--exit-node-allow-lan-access=false"}) {
 		t.Fatalf("changed=%v err=%v calls=%v", changed, err, calls)
 	}
 	if _, err := s.ApplyExitNode(context.Background(), tn, "gone"); err == nil || len(calls) != 1 {
@@ -453,6 +456,91 @@ func TestMayBlockOnlyWhenAnExitNodeIsWanted(t *testing.T) {
 	} {
 		if got := tc.p.MayBlock(); got != tc.want {
 			t.Errorf("%+v: MayBlock = %v", tc.p, got)
+		}
+	}
+}
+
+func TestApplyExitNodeSameNodeReportsLANOffFailure(t *testing.T) {
+	s := System{run: func(context.Context, string, ...string) ([]byte, error) {
+		return nil, errors.New("tailscale: permission denied")
+	}}
+	tn, _ := parseTailnet([]byte(`{"BackendState":"Running","Peer":{"k":{"HostName":"home-router","ExitNode":true}}}`))
+	if changed, err := s.ApplyExitNode(context.Background(), tn, "home-router"); changed || err == nil {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+}
+
+func TestIsLANPrefix(t *testing.T) {
+	for _, c := range []struct {
+		prefix string
+		want   bool
+	}{
+		{"10.30.0.0/24", true},
+		{"10.0.0.0/16", true},
+		{"172.16.4.0/22", true},
+		{"192.168.8.0/24", true},
+		{"192.168.0.0/16", true},
+		{"fd12:3456:789a:1::/64", true},
+		{"fd12:3456:789a::/48", true},
+		{"10.0.0.0/8", false},      // wider than /16
+		{"172.0.0.0/12", false},    // not inside 172.16.0.0/12
+		{"172.32.0.0/16", false},   // just past 172.16.0.0/12
+		{"203.0.113.0/24", false},  // public
+		{"0.0.0.0/1", false},       // half the internet
+		{"128.0.0.0/1", false},     // the other half
+		{"0.0.0.0/0", false},       // everything
+		{"100.64.0.0/10", false},   // Tailscale addresses
+		{"100.64.0.0/24", false},   // inside the Tailscale range
+		{"2001:db8:1::/64", false}, // global IPv6
+		{"fd00::/8", false},        // wider than /48
+		{"fc00::/7", false},        // the whole ULA range
+		{"fd7a:115c:a1e0::/48", false},
+		{"fd7a:115c:a1e0:ab12::/64", false},
+		{"::/0", false},
+		{"::ffff:10.0.0.0/120", false}, // IPv4-mapped
+	} {
+		if got := isLANPrefix(netip.MustParsePrefix(c.prefix)); got != c.want {
+			t.Errorf("isLANPrefix(%s) = %v, want %v", c.prefix, got, c.want)
+		}
+	}
+}
+
+// A trusted network decides which subnets it hands out. Only private ranges
+// of a sane width may skip the tunnel, whichever proof made it trusted.
+func TestTrustedNetworkBypassKeepsOnlyPrivateLAN(t *testing.T) {
+	handedOut := []string{
+		"10.30.0.0/24", "fd12:3456:789a:1::/64",
+		"203.0.113.0/24", "0.0.0.0/1", "128.0.0.0/1", "0.0.0.0/0",
+		"2001:db8:1::/64", "10.0.0.0/8", "100.64.0.0/10", "fd7a:115c:a1e0::/48",
+	}
+	want := []string{"10.30.0.0/24", "fd12:3456:789a:1::/64"}
+	network := func(ssid string) *Network {
+		n := &Network{Device: "wlan0", SSID: ssid, KeyMgmt: "wpa-psk"}
+		for _, s := range handedOut {
+			n.Subnets = append(n.Subnets, netip.MustParsePrefix(s))
+		}
+		return n
+	}
+	tn := Tailnet{Running: true, Peers: []Peer{router("lan-router", "10.30.0.0/24")}}
+	via := fakeProber{via: map[string]string{"lan-router": "10.30.0.1"}, reach: map[string]bool{"10.40.0.1:53": true}}
+
+	for _, c := range []struct {
+		name  string
+		p     Policy
+		tn    Tailnet
+		pr    fakeProber
+		trust string
+	}{
+		{"router home", Policy{ExitNode: "exit-1", RouterHome: true}, tn, via, TrustHome},
+		{"site router", Policy{ExitNode: "exit-1", SiteRouterTrust: true, SiteRouterTargets: []string{"10.40.0.1:53"}}, tn, via, TrustSite},
+		{"trusted wifi", Policy{ExitNode: "exit-1", TrustedWifis: []string{"synthetic-5Ghz"}}, Tailnet{Running: true}, fakeProber{}, TrustTrustedWifi},
+	} {
+		v := decide(t, c.p, network("synthetic-5Ghz"), c.tn, c.pr)
+		if v.Trust != c.trust || !slices.Equal(v.Bypass, want) {
+			t.Errorf("%s: trust=%s bypass=%q", c.name, v.Trust, v.Bypass)
+		}
+		if n := len(handedOut) - len(want); len(v.Warnings) != n {
+			t.Errorf("%s: want %d warnings, got %q", c.name, n, v.Warnings)
 		}
 	}
 }

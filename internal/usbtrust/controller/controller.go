@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,6 +18,13 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/usbtrust/broker"
 	"github.com/JadeOpenServices/gjallarOS/internal/usbtrust/readmodel"
 )
+
+// ErrHeld means the USB device list could not be read while everything else
+// checked out: the trust state verified, USBGuard's fallback blocks new
+// devices and USBGuard is the same run as at the last good read. Devices
+// keep the state USBGuard holds and the next round tries again. The caller
+// must not block every device for it (L214).
+var ErrHeld = errors.New("USB devices kept as they are until the device list can be read again")
 
 type Controller struct {
 	Reader                       readmodel.Reader
@@ -52,6 +60,9 @@ type Controller struct {
 	sessions         usbtrust.Sessions
 	persistenceReady bool
 	implicit         usbtrust.Target
+	// instance is the USBGuard run the sessions belong to, from the last
+	// good device list. Empty until then, and after a restart.
+	instance string
 	// bluetooth keeps the last Bluetooth address read per runtime ID. A
 	// blocked part loses its driver and its address with it; without the
 	// cache it would read as "not checked" and be allowed again.
@@ -634,12 +645,21 @@ func (c *Controller) syncImplicit(ctx context.Context) error {
 
 func (c *Controller) snapshot(ctx context.Context) (input usbtrust.AuditInput, err error) {
 	defer func() {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrHeld) {
 			c.sessions.Reset()
 		}
 	}()
 	if c.Reader.Resolved == nil || c.Reader.Trust == nil || c.Reader.Observations == nil {
 		return input, fmt.Errorf("USB trust sources are incomplete")
+	}
+	// USBGuard numbers devices from the start again after a restart, so
+	// choices made for the old run must not carry over to the new one, and
+	// the new run's fallback has to be set again.
+	before, beforeOK := c.readInstance(ctx)
+	if beforeOK && c.instance != "" && before != c.instance {
+		c.sessions.Reset()
+		c.implicit = ""
+		c.instance = ""
 	}
 	input.Expected, err = c.Reader.Expected(ctx)
 	if err != nil {
@@ -660,9 +680,18 @@ func (c *Controller) snapshot(ctx context.Context) (input usbtrust.AuditInput, e
 	c.armed.Store(input.Trusted != nil && input.Trusted.Enforcement != nil && input.Trusted.Enforcement.Armed)
 	input.Lapse = usbtrust.NewLapse(c.Reader.LapseAfter, time.Now().UTC(), input.Trusted)
 	input.Observed, err = c.Reader.Observed(ctx)
+	after, afterOK := c.readInstance(ctx)
 	if err != nil {
+		if errors.Is(err, usbtrust.ErrListUnreadable) && beforeOK && afterOK && c.mayHold(before, after) {
+			return input, fmt.Errorf("%w: %w", ErrHeld, err)
+		}
 		return input, err
 	}
+	if beforeOK != afterOK || before != after {
+		c.instance = ""
+		return input, fmt.Errorf("USBGuard restarted while the devices were read")
+	}
+	c.instance = after
 	c.rememberBluetooth(input.Observed)
 	err = c.sessions.Observe(input.Observed)
 	return input, err
@@ -811,10 +840,36 @@ func (c *Controller) apply(ctx context.Context, input usbtrust.AuditInput) error
 	if err := c.syncImplicit(ctx); err != nil {
 		return err
 	}
-	if c.EnforcementEnabled() {
-		return c.Apply(ctx, policy)
+	if !c.EnforcementEnabled() {
+		return nil
 	}
-	return nil
+	err = c.Apply(ctx, policy)
+	if err != nil && errors.Is(err, usbtrust.ErrListUnreadable) {
+		// Apply reads the list again before it acts. The snapshot of this
+		// round set c.instance, so the run must still be that one.
+		if id, ok := c.readInstance(ctx); ok && c.mayHold(id, id) {
+			return fmt.Errorf("%w: %w", ErrHeld, err)
+		}
+	}
+	return err
+}
+
+// readInstance names the running USBGuard daemon. ok is false without a
+// source or when the name cannot be read.
+func (c *Controller) readInstance(ctx context.Context) (id string, ok bool) {
+	if c.Reader.Instance == nil {
+		return "", false
+	}
+	id, err := c.Reader.Instance.Instance(ctx)
+	return id, err == nil && id != ""
+}
+
+// mayHold reports whether a failed list read may keep devices as they are:
+// the USBGuard run was read before and after the attempt, both times the run
+// of the last good list, and USBGuard blocks devices it has no rule for.
+// Anything else keeps the fail-closed path.
+func (c *Controller) mayHold(before, after string) bool {
+	return c.instance != "" && before == c.instance && after == c.instance && c.implicit == usbtrust.TargetBlock
 }
 
 func (c *Controller) change(input usbtrust.AuditInput, request broker.Request) (usbtrust.Document, error) {

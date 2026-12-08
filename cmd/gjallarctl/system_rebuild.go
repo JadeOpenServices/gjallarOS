@@ -170,7 +170,7 @@ func startSystemRebuild(opts rebuildOptions, stdout, stderr io.Writer) int {
 	userConfig, err := config.Load(filepath.Join(systemcheckout.Path, "user.config.json"))
 	if err == nil && userConfig.Management.Enable && os.Geteuid() != 0 {
 		fmt.Fprintln(stdout, "[gjallarOS] Managed endpoint: authenticating as root for rebuild.")
-		return runCommand(context.Background(), stdout, stderr, "su", "-l", "-c", shellJoin(rootArgs), "root")
+		return runForegroundCommand(stdout, stderr, "su", "-l", "-c", shellJoin(rootArgs), "root")
 	}
 	return runPrivilegedCommand(context.Background(), stdout, stderr, rootArgs...)
 }
@@ -213,6 +213,12 @@ func runSystem(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := systemcheckout.CheckOwnership(systemcheckout.Path); err != nil {
+		fmt.Fprintf(stderr, "[gjallarOS] Error: %v; nothing rebuilt\n", err)
+		return 1
+	}
+	// Root's git runs in the checkout from here on; ownership first, so
+	// that only root changes what CheckGit reads (L147).
+	if err := systemcheckout.CheckGit(systemcheckout.Path); err != nil {
 		fmt.Fprintf(stderr, "[gjallarOS] Error: %v; nothing rebuilt\n", err)
 		return 1
 	}

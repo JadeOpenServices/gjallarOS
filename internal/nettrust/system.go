@@ -410,7 +410,11 @@ func (s System) ApplyExitNode(ctx context.Context, tn Tailnet, want string) (boo
 	case want == "" && current == nil:
 		return false, nil
 	case want != "" && current != nil && current.Matches(want):
-		return false, nil
+		// Older versions turned LAN access on with the exit node, and the
+		// setting stays in tailscaled. Turning it off is a no-op when it
+		// is already off, so it does not count as a change.
+		_, err := s.tailscale(ctx, "set", "--exit-node-allow-lan-access=false")
+		return false, err
 	case want == "":
 		_, err := s.tailscale(ctx, "set", "--exit-node=")
 		return err == nil, err
@@ -427,8 +431,10 @@ func (s System) ApplyExitNode(ctx context.Context, tn Tailnet, want string) (boo
 		if peer == nil {
 			return false, fmt.Errorf("exit node %q is not in this tailnet", want)
 		}
-		// LAN access keeps captive portals and local printers usable.
-		_, err := s.tailscale(ctx, "set", "--exit-node="+peer.IPs[0].String(), "--exit-node-allow-lan-access=true")
+		// LAN access stays off: Tailscale would keep every subnet the
+		// network hands out outside the tunnel, public ones included.
+		// Trusted networks reach their LAN through ApplyBypass instead.
+		_, err := s.tailscale(ctx, "set", "--exit-node="+peer.IPs[0].String(), "--exit-node-allow-lan-access=false")
 		return err == nil, err
 	}
 }

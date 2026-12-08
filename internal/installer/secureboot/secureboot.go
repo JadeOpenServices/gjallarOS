@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/termout"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/rootfile"
 )
@@ -62,7 +64,15 @@ func Provision(ctx context.Context) (Recovery, error) {
 	}
 
 	if !keyExists {
-		if err := run(ctx, "sudo", privilegedTool("sbctl"), "create-keys"); err != nil {
+		// The key names carry the install date and minute, so MokManager
+		// and a later install tell this key from older ones, also from one
+		// made earlier the same day (R47). sbctl reads its
+		// configuration from the pipe before it locks itself down.
+		conf, err := sbctlConfig(time.Now().UTC().Format("2006-01-02 15:04 UTC"))
+		if err != nil {
+			return Recovery{}, err
+		}
+		if err := runWithInput(ctx, conf, "sudo", privilegedTool("sbctl"), "--config", "/dev/stdin", "create-keys"); err != nil {
 			return Recovery{}, fmt.Errorf(
 				"create Secure Boot keys: %w",
 				err,
@@ -425,7 +435,8 @@ func verifyBootArtifacts(ctx context.Context) error {
 	out, err := cmd.CombinedOutput()
 
 	if len(out) > 0 {
-		_, _ = os.Stdout.Write(out)
+		stdout, _ := termout.Output()
+		_, _ = stdout.Write(out)
 	}
 
 	if err == nil {
@@ -498,17 +509,13 @@ var writeRootFile = rootfile.Write
 var runWithInput = func(ctx context.Context, input []byte, name string, args ...string) error {
 	cmd := commandContext(ctx, name, args...)
 	cmd.Stdin = bytes.NewReader(input)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return termout.Attach(cmd)
 }
 
 var run = func(ctx context.Context, name string, args ...string) error {
 	cmd := commandContext(ctx, name, args...)
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return termout.Attach(cmd)
 }
 
 var geteuid = os.Geteuid

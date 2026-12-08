@@ -15,6 +15,7 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/prompt"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/secureboot"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/sourcerevision"
+	"github.com/JadeOpenServices/gjallarOS/internal/installer/targetdisk"
 	"github.com/JadeOpenServices/gjallarOS/internal/tty"
 )
 
@@ -31,10 +32,55 @@ func recordFailure(out io.Writer, err error) {
 	}
 }
 
-// reportAllowed is true when a person sits at this install: stdin is a
+// saveFailureToBootStick writes the error text and the redacted run log to
+// the GJLOGS partition of the stick this run booted from, without asking
+// (Plane 388 b: the T480s stick carried only the ODDC report, no error text).
+// Best effort: a warning is printed, the failure itself stands either way.
+func saveFailureToBootStick(ctx context.Context, out io.Writer, runLog *logKeeper, runErr error, targetDisk string, user config.User) {
+	drives, err := listSaveDrives(ctx, targetDisk)
+	if err != nil {
+		fmt.Fprintf(out, "WARNING: failure not saved to the stick: no drive list: %v\n", err)
+		return
+	}
+	if os.Geteuid() == 0 {
+		drives = unmountedOnly(drives)
+	}
+	var stick *targetdisk.SaveDrive
+	for i, d := range drives {
+		if d.BootStick {
+			stick = &drives[i]
+			break
+		}
+	}
+	if stick == nil {
+		return
+	}
+	now := time.Now()
+	files := []savedFile{{
+		name: "gjallaros-error-" + now.UTC().Format("20060102-150405") + ".txt",
+		// Redacted like the report's error line: no user, host or other
+		// known values of this machine land on the stick.
+		data: []byte("ERROR: " + installreport.ErrorText(runErr.Error(), knownValues(user)) + "\n"),
+	}}
+	if logData, err := runLog.export(); err != nil {
+		fmt.Fprintf(out, "WARNING: install log not saved to the stick: %v\n", err)
+	} else if logData != nil {
+		files = append(files, savedFile{name: "gjallaros-" + installlog.FileName(now), data: logData})
+	}
+	names, err := writeToDrive(ctx, targetDisk, *stick, files)
+	for _, name := range names {
+		fmt.Fprintf(out, "Saved %s on the installer stick (GJLOGS).\n", name)
+	}
+	if err != nil {
+		fmt.Fprintf(out, "WARNING: failure not saved to the stick: %v\n", err)
+	}
+}
+
+// personAtInstall is true when a person sits at this install: stdin is a
 // terminal, and the run is not resumed, unattended or managed. Nobody is
-// asked anything otherwise.
-func reportAllowed(in io.Reader, user config.User) bool {
+// asked anything otherwise: no install report, no second try of a failed
+// nixos-install.
+func personAtInstall(in io.Reader, user config.User) bool {
 	if os.Getenv("GJALLAR_INSTALLER_RESUMED") == "1" || user.UnattendedInstall || user.Management.Enable {
 		return false
 	}

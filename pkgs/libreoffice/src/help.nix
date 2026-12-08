@@ -1,5 +1,5 @@
 { fetchurl, ... }:
 fetchurl {
-  sha256 = "0s2gpgikdqksl5fkn4j6k5ni9hlxab3ycmxfmi94qg5i6062gq77";
-  url = "https://download.documentfoundation.org/libreoffice/src/26.8.2/libreoffice-help-26.8.2.2.tar.xz";
+  sha256 = "sha256-77gt6ah9qmv9xLOpuxwlVHbyHG/ly4+3vWIX5ggscrg=";
+  url = "https://download.documentfoundation.org/libreoffice/src/26.8.3/libreoffice-help-26.8.3.1.tar.xz";
 }

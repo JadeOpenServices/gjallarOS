@@ -26,6 +26,8 @@ buildGoModule {
       ../../cmd
       ../../internal/ai
       ../../internal/binarycache
+      ../../internal/blockdev
+      ../../internal/capped
       ../../internal/devgate
       ../../internal/gittest
       ../../internal/hardware
@@ -34,13 +36,19 @@ buildGoModule {
       ../../internal/installer
       ../../internal/localchanges
       ../../internal/managedapps
+      ../../internal/movehelper
       ../../internal/nettrust
       ../../internal/noctalia
       ../../internal/oddccli
       ../../internal/preset
+      ../../internal/rootdisk
+      ../../internal/rootformat
+      ../../internal/rootrequest
+      ../../internal/safefs
       ../../internal/settings
       ../../internal/snapshots
       ../../internal/sshsig
+      ../../internal/sysfs
       ../../internal/tty
       ../../internal/usbtrust
       ../../internal/winesandbox
@@ -59,9 +67,12 @@ buildGoModule {
   subPackages = [ "cmd/gjallarctl" ];
 
   env.CGO_ENABLED = "0";
+  # The chip check runs as root (installer, `installer tpm2`): a store path,
+  # never a PATH lookup.
   ldflags = [
     "-s"
     "-w"
+    "-X github.com/JadeOpenServices/gjallarOS/internal/installer/diskcrypto.PCRLock=${systemd}/lib/systemd/systemd-pcrlock"
   ];
 
   postInstall = ''

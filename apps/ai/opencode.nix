@@ -10,26 +10,13 @@ pkgs.opencode.overrideAttrs (old: {
     from pathlib import Path
     import re
 
-    candidates = [
-        Path(
-            "packages/opencode/src/cli/cmd/tui/"
-            "routes/home.tsx"
-        ),
-        Path(
-            "packages/opencode/src/cli/cmd/tui/"
-            "routes/home/index.tsx"
-        ),
-    ]
+    # Upstream moved the TUI to packages/tui (opencode 1.19).
+    target = Path("packages/tui/src/routes/home.tsx")
 
-    target = next(
-        (p for p in candidates if p.exists()),
-        None,
-    )
-
-    if target is None:
+    if not target.exists():
         raise SystemExit(
             "gjallarCode logo patch: "
-            "OpenCode home source not found"
+            f"OpenCode home source not found at {target}"
         )
 
     source = target.read_text()
@@ -66,7 +53,7 @@ pkgs.opencode.overrideAttrs (old: {
             f"expected one Logo element, found {count}"
         )
 
-    patched = re.sub(
+    patched, count = re.subn(
         r'(?m)^import\s+\{\s*Logo\s*\}\s+from\s+'
         r'["\'][^"\']*logo["\'];?\s*\n',
         "",
@@ -74,13 +61,10 @@ pkgs.opencode.overrideAttrs (old: {
         count=1,
     )
 
-    patched = re.sub(
-        r'(?m)^import\s+Logo\s+from\s+'
-        r'["\'][^"\']*logo["\'];?\s*\n',
-        "",
-        patched,
-        count=1,
-    )
+    if count != 1:
+        raise SystemExit(
+            "gjallarCode logo patch: Logo import not found"
+        )
 
     target.write_text(patched)
 

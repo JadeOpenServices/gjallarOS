@@ -1,0 +1,36 @@
+# Room for the Nix store and Nix with the release cache as a substituter, for
+# the jobs of cache.yml. Runs after actions/checkout (it reads
+# deployment/binary-cache.json).
+name: Nix with the release cache
+description: Frees disk space and installs Nix that downloads from the signed release cache.
+runs:
+  using: composite
+  steps:
+    # The runner image ships about 14 GB free.
+    - name: Free disk space
+      shell: bash
+      run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+
+    # The job downloads what earlier tags already put into the cache, so a
+    # tag builds only the packages it changed instead of all of them again
+    # (that took 2.5 to 4.5 hours each). Nix accepts only files signed with
+    # the key in deployment/binary-cache.json; an empty file (forks) adds
+    # nothing.
+    - name: Read the release cache
+      id: cache
+      shell: bash
+      run: |
+        python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+        import json
+        c = json.load(open("deployment/binary-cache.json"))
+        url, key = c.get("url", ""), c.get("publicKey", "")
+        if url.startswith("https://") and key:
+            print("conf<<END")
+            print("extra-substituters = " + url)
+            print("extra-trusted-public-keys = " + key)
+            print("END")
+        PY
+
+    - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      with:
+        extra_nix_config: ${{ steps.cache.outputs.conf }}

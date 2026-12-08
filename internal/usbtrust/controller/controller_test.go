@@ -19,11 +19,12 @@ type sources struct {
 	observed   []usbtrust.ObservedDevice
 	doc        *usbtrust.Document
 	trustError error
+	observeErr error
 }
 
 func (s *sources) Resolved(context.Context) (map[string]any, error) { return s.resolved, nil }
 func (s *sources) Observed(context.Context) ([]usbtrust.ObservedDevice, error) {
-	return s.observed, nil
+	return s.observed, s.observeErr
 }
 func (s *sources) Trusted(context.Context) (*usbtrust.Document, error) { return s.doc, s.trustError }
 
