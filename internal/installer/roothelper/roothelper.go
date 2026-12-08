@@ -80,7 +80,8 @@ func Run(ctx context.Context, helper string, req, res any) error {
 }
 
 // ErrorText is the last line a step wrote to stderr, as plain text of at
-// most 200 characters.
+// most 200 characters: it can quote text read from the old disk, so
+// terminal codes and other control characters are dropped.
 func ErrorText(stderr string) string {
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
 	var b strings.Builder

@@ -20,7 +20,7 @@ jobs:
   check:
     if: github.repository == 'JadeOpenServices/gjallarOS'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,3 +34,14 @@ jobs:
           '.#checks.x86_64-linux.copies'
           '.#checks.x86_64-linux.debt'
           '.#checks.x86_64-linux.legacy-names'
+
+      # Each Go package builds from its own folder list (lib.fileset), so a
+      # new internal/ package missing from a list only fails here, not in
+      # go test. docs/maintainers.md#upkeep-checks.
+      - name: Go packages
+        run: >-
+          nix build --print-build-logs --no-link --keep-going
+          '.#gjallarctl'
+          '.#gjallar-installer'
+          '.#gjallar-usbtrustd'
+          '.#gjallar-settingsd'

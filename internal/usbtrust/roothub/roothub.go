@@ -6,13 +6,13 @@ package roothub
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/JadeOpenServices/gjallarOS/internal/sysfs"
 	"github.com/JadeOpenServices/gjallarOS/internal/usbtrust"
 )
 
@@ -31,10 +31,10 @@ var rootHubPath = regexp.MustCompile(`^usb[0-9]+$`)
 
 var rootPortPath = regexp.MustCompile(`^([0-9]+)-([0-9]+)$`)
 
-// RootHubs reads the root hubs below sysfs (normally "/sys").
-func RootHubs(sysfs string) ([]RootHub, error) {
+// RootHubs reads the root hubs below the sysfs mount sys (normally "/sys").
+func RootHubs(sys string) ([]RootHub, error) {
 	matches, err := filepath.Glob(
-		filepath.Join(sysfs, "bus", "usb", "devices", "usb*"),
+		filepath.Join(sys, "bus", "usb", "devices", "usb*"),
 	)
 	if err != nil {
 		return nil, err
@@ -53,7 +53,7 @@ func RootHubs(sysfs string) ([]RootHub, error) {
 			return nil, fmt.Errorf("resolve %s: %w", name, err)
 		}
 
-		version, err := readTrimmed(filepath.Join(real, "version"))
+		version, err := sysfs.Text(filepath.Join(real, "version"))
 		if err != nil {
 			return nil, fmt.Errorf("read %s version: %w", name, err)
 		}
@@ -91,12 +91,12 @@ func hubName(version string) string {
 }
 
 func pciID(dir string) string {
-	vendor, err := readTrimmed(filepath.Join(dir, "vendor"))
+	vendor, err := sysfs.Text(filepath.Join(dir, "vendor"))
 	if err != nil {
 		return ""
 	}
 
-	device, err := readTrimmed(filepath.Join(dir, "device"))
+	device, err := sysfs.Text(filepath.Join(dir, "device"))
 	if err != nil {
 		return ""
 	}
@@ -109,15 +109,6 @@ func pciID(dir string) string {
 	}
 
 	return vendor + ":" + device
-}
-
-func readTrimmed(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-
-	return strings.TrimSpace(string(data)), nil
 }
 
 // Wiring names the root port behind a kernel port path like "1-9". It

@@ -29,6 +29,7 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/move/prepared"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/move/repocopy"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/move/storecopy"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootrequest"
 	"github.com/JadeOpenServices/gjallarOS/internal/safefs"
 	"github.com/JadeOpenServices/gjallarOS/internal/usbtrust/btaddr"
 	"golang.org/x/sys/unix"
@@ -158,26 +159,12 @@ func Run(base string, in io.Reader, out io.Writer) error {
 	return json.NewEncoder(out).Encode(result)
 }
 
+// readRequest reads one request. It can carry the old disk's key, so a
+// request that fails is still returned for Run to clear.
 func readRequest(in io.Reader) (Request, error) {
 	var req Request
-	data, err := io.ReadAll(io.LimitReader(in, MaxRequest+1))
-	if err != nil {
-		return req, fmt.Errorf("read request: %w", err)
-	}
-	// The request can carry the old disk's key.
-	defer clear(data)
-	if len(data) > MaxRequest {
-		return req, fmt.Errorf("request is over %d bytes", MaxRequest)
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return req, fmt.Errorf("read request: %w", err)
-	}
-	if dec.More() {
-		return req, errors.New("read request: more than one request")
-	}
-	return req, nil
+	err := rootrequest.Read(in, MaxRequest, &req)
+	return req, err
 }
 
 // Dirs makes base with Old and New in it, owned by the helper's user and

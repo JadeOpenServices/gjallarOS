@@ -21,6 +21,24 @@ workaround without an entry or with an overdue security review
 ([Old names](upgrading.md#old-names)). `.github/workflows/upkeep.yml` runs
 all three on every push to `dev`, on pull requests and once a week.
 
+The same workflow also builds the Go packages (`gjallarctl`,
+`gjallar-installer`, `gjallar-usbtrustd`, `gjallar-settingsd`). Each one
+builds from a list of folders in its `default.nix`, not from the whole
+repository, so a new `internal/` package must go into the list of every
+package that imports it. `go test ./...` does not catch a missing folder;
+only the Nix build does. v2026.10.74 failed in the release cache for this
+reason (`internal/sysfs` and `internal/rootrequest` missing).
+
+## Device identity
+
+`/etc/machine-id` is a name, not proof. Every program can read it, root on
+any machine can set it, and a copied disk takes it to other hardware. Code
+that has to know "this is the same device" checks a key the TPM holds: USB
+trust signs its state with a TPM key, the disk unlock is sealed to the TPM,
+and settings files are signed with the TPM-sealed host key. Use the
+machine-id to tell devices apart in names, logs and file labels, never as
+the reason to accept a file or a request.
+
 ## Release cache
 
 gjallarOS patches a few packages (Noctalia, its greeter, the Nextcloud client
@@ -34,6 +52,26 @@ downloads a package whenever it matches one built for any tag. Anything
 missing still builds locally. The workflow itself downloads from the same
 cache, so a tag builds only the packages that changed since the tags before
 it.
+
+The build runs with `--keep-going`, so one broken package does not hide the
+others: a failed run lists every package that failed. Any failure still stops
+the run before signing, and nothing gets uploaded. v2026.10.75 failed this
+way on OpenCode, whose logo patch looked for a file upstream had moved.
+
+LibreOffice and Wine compile from source for hours each. Built in one job,
+they shared the runner and ran past GitHub's 6 hour job limit
+(v2026.10.76). So the workflow has two parts:
+
+- `heavy`: one job per package (LibreOffice, Wine), each on its own runner.
+  It builds the package, or downloads it when an earlier tag already put it
+  into the cache, and hands the result to `build` as a run artifact. These
+  jobs never see the signing key.
+- `build`: starts when both `heavy` jobs are done and waits for the
+  approval. It adds their builds to its store, builds the rest of
+  `prebuilt`, signs everything and uploads it.
+
+A new heavy package (one that takes more than an hour on the runner) goes
+into the `heavy` matrix in `cache.yml` by its flake package name.
 
 `system/release` holds the name of the last release tag. The commit that gets
 a new tag sets it to that tag first; the workflow stops when the two differ.
@@ -429,11 +467,15 @@ Proxmox host. From the laptop, put `ssh root@pve01.openjade.de` in front.
    disks (`nextcloud-pool-1` on pve01):
 
    ```sh
-   qm create 200 --name gjallaros-build --ostype l26 --machine q35 --bios ovmf --cores 6 --memory 8192 --scsihw virtio-scsi-single --agent 1 --onboot 1 --net0 virtio,bridge=vmbr250 --efidisk0 <storage>:1,efitype=4m,pre-enrolled-keys=0 --virtio0 <storage>:0,import-from=/var/tmp/gjallaros-build.qcow2 --boot order=virtio0
+   qm create 200 --name gjallaros-build --ostype l26 --machine q35 --bios ovmf --cores 6 --memory 16384 --scsihw virtio-scsi-single --agent 1 --onboot 1 --net0 virtio,bridge=vmbr250 --efidisk0 <storage>:1,efitype=4m,pre-enrolled-keys=0 --virtio0 <storage>:0,import-from=/var/tmp/gjallaros-build.qcow2 --boot order=virtio0
    qm resize 200 virtio0 80G
    qm start 200
    rm /var/tmp/gjallaros-build.qcow2
    ```
+
+   16 GB is the floor: with 8 GB the release build of the installer
+   image ran out of memory (2026-12-02). To change it on a VM that
+   already exists, use `qm set 200 --memory 16384` and restart the VM.
 
    The VM has no login at all: no password, no SSH, no console user. The
    guest agent (`--agent 1`) is the only way in, and only for root on the
@@ -649,6 +691,17 @@ its journal says the statement was pushed.
 
 Run these from the checkout, on the branch the release goes to.
 
+First run the [upkeep checks](#upkeep-checks) the way the workflow does
+(without submodules). A failure here shows up on `dev` right after the tag
+otherwise, and the fix then lands after the release:
+
+```sh
+nice -n 10 ionice -c3 nix build --max-jobs 2 --cores 4 --no-link --keep-going "git+file://$PWD#checks.x86_64-linux.copies" "git+file://$PWD#checks.x86_64-linux.debt" "git+file://$PWD#checks.x86_64-linux.legacy-names" "git+file://$PWD#gjallarctl" "git+file://$PWD#gjallar-installer" "git+file://$PWD#gjallar-usbtrustd" "git+file://$PWD#gjallar-settingsd"
+```
+
+New files must be `git add`ed (or `git add -N`) first, or the checks do
+not see them.
+
 1. On the release commit, set `system/release` to the new tag name.
 2. Build the makers and get the README lines. Any new file the build
    needs must be `git add`ed first (see [Release key](#1-release-key)).
@@ -688,9 +741,11 @@ Run these from the checkout, on the branch the release goes to.
    Without `secret-tool` on the path, put
    `nix shell nixpkgs#libsecret -c` in front of the last `git`. The tag
    starts two workflows: the installer release (`installer-iso.yml`) and
-   the release cache (`cache.yml`). `build` runs for 1 to 6 hours.
-5. Approve the release cache. Its job waits for the `release-cache`
-   environment: open the "Release cache" run under Actions → "Review
+   the release cache (`cache.yml`). The `heavy` jobs run for up to 6
+   hours, then `build` for up to 6 more.
+5. Approve the release cache. Its `build` job waits for the
+   `release-cache` environment, and asks only once both `heavy` jobs are
+   done: open the "Release cache" run under Actions → "Review
    deployments" → tick `release-cache` → Approve. With `gh`:
 
    ```sh

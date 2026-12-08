@@ -43,10 +43,12 @@ buildGoModule {
       ../../internal/preset
       ../../internal/rootdisk
       ../../internal/rootformat
+      ../../internal/rootrequest
       ../../internal/safefs
       ../../internal/settings
       ../../internal/snapshots
       ../../internal/sshsig
+      ../../internal/sysfs
       ../../internal/tty
       ../../internal/usbtrust
       ../../internal/winesandbox

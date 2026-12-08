@@ -13,7 +13,6 @@
 package rootdisk
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -30,6 +29,8 @@ import (
 	"github.com/JadeOpenServices/gjallarOS/internal/blockdev"
 	"github.com/JadeOpenServices/gjallarOS/internal/capped"
 	"github.com/JadeOpenServices/gjallarOS/internal/installer/diskplan"
+	"github.com/JadeOpenServices/gjallarOS/internal/rootrequest"
+	"github.com/JadeOpenServices/gjallarOS/internal/sysfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -159,21 +160,9 @@ func Run(in io.Reader, out io.Writer) error {
 
 // ReadRequest reads and checks one request.
 func ReadRequest(in io.Reader) (Request, error) {
-	data, err := io.ReadAll(io.LimitReader(in, MaxRequest+1))
-	if err != nil {
-		return Request{}, fmt.Errorf("read the request: %w", err)
-	}
-	if len(data) > MaxRequest {
-		return Request{}, fmt.Errorf("the request is over %d bytes", MaxRequest)
-	}
 	var req Request
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		return Request{}, fmt.Errorf("read the request: %w", err)
-	}
-	if dec.More() {
-		return Request{}, errors.New("the request has more than one value")
+	if err := rootrequest.Read(in, MaxRequest, &req); err != nil {
+		return Request{}, err
 	}
 	return req, req.check()
 }
@@ -414,7 +403,7 @@ func partitions(d blockdev.Device) ([]part, error) {
 			return nil, err
 		}
 		p := part{Name: e.Name(), Number: uint(number)}
-		if p.DevNum, err = readText(filepath.Join(sub, "dev")); err != nil {
+		if p.DevNum, err = sysfs.Text(filepath.Join(sub, "dev")); err != nil {
 			return nil, err
 		}
 		if p.Start, err = readUint(filepath.Join(sub, "start")); err != nil {
@@ -818,16 +807,8 @@ func tool(d blockdev.Device, name string, args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-func readText(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(data)), nil
-}
-
 func readUint(path string) (uint64, error) {
-	text, err := readText(path)
+	text, err := sysfs.Text(path)
 	if err != nil {
 		return 0, err
 	}

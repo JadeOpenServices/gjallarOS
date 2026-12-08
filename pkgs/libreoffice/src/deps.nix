@@ -147,11 +147,11 @@
     md5name = "032b71cb597edd92a0b270b916188281bc35be55296b263f6817b29adbcb1709-libetonyek-0.1.13.tar.xz";
   }
   {
-    name = "expat-2.9.0.tar.xz";
-    url = "https://dev-www.libreoffice.org/src/expat-2.9.0.tar.xz";
-    sha256 = "1e6371862cc31999b368c3b89b49994f0677e1bab5f1b2b85ae3741f5d803051";
+    name = "expat-2.10.0.tar.xz";
+    url = "https://dev-www.libreoffice.org/src/expat-2.10.0.tar.xz";
+    sha256 = "c624ba2998fc65df1163a49641ff3f9ab73138b11641d92c86bee0fb01b1bc7f";
     md5 = "";
-    md5name = "1e6371862cc31999b368c3b89b49994f0677e1bab5f1b2b85ae3741f5d803051-expat-2.9.0.tar.xz";
+    md5name = "c624ba2998fc65df1163a49641ff3f9ab73138b11641d92c86bee0fb01b1bc7f-expat-2.10.0.tar.xz";
   }
   {
     name = "Firebird-3.0.14.33856-0.tar.bz2";
@@ -455,11 +455,11 @@
     md5name = "17410483b5b5f267aa18b7e00b65e6e0-hsqldb_1_8_0.zip";
   }
   {
-    name = "hunspell-1.7.5.tar.gz";
-    url = "https://dev-www.libreoffice.org/src/hunspell-1.7.5.tar.gz";
-    sha256 = "2e559f0c2a592ba48e421477f58e9bf7e01062277a4a7821afb52fc9401010ae";
+    name = "hunspell-1.7.6.tar.gz";
+    url = "https://dev-www.libreoffice.org/src/hunspell-1.7.6.tar.gz";
+    sha256 = "9c650ace31d4d8cc1da925a9507c3de1d50f1a54857af2f72429f517d5d53467";
     md5 = "";
-    md5name = "2e559f0c2a592ba48e421477f58e9bf7e01062277a4a7821afb52fc9401010ae-hunspell-1.7.5.tar.gz";
+    md5name = "9c650ace31d4d8cc1da925a9507c3de1d50f1a54857af2f72429f517d5d53467-hunspell-1.7.6.tar.gz";
   }
   {
     name = "hyphen-2.8.9.tar.gz";
@@ -588,11 +588,11 @@
     md5name = "10223cc8c219427c86a4c66ce98282a00c7f4d9b0609355146282344783007f2-language-subtag-registry-2026-9-17.tar.bz2";
   }
   {
-    name = "lcms2-2.19.1.tar.gz";
-    url = "https://dev-www.libreoffice.org/src/lcms2-2.19.1.tar.gz";
-    sha256 = "bfc54f7bab59fbc921012014a8032e4cba4abd46db47d46b76416a8c0b2815c8";
+    name = "lcms2-2.20.tar.gz";
+    url = "https://dev-www.libreoffice.org/src/lcms2-2.20.tar.gz";
+    sha256 = "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9";
     md5 = "";
-    md5name = "bfc54f7bab59fbc921012014a8032e4cba4abd46db47d46b76416a8c0b2815c8-lcms2-2.19.1.tar.gz";
+    md5name = "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9-lcms2-2.20.tar.gz";
   }
   {
     name = "libassuan-3.0.2.tar.bz2";
@@ -756,11 +756,11 @@
     md5name = "97bd2ba5738aebdba1bc31f30f1be42f1404386c94105ad5990d839a1311c8a5-mythes-1.2.6.tar.xz";
   }
   {
-    name = "nss-3.132-with-nspr-4.39.tar.gz";
-    url = "https://dev-www.libreoffice.org/src/nss-3.132-with-nspr-4.39.tar.gz";
-    sha256 = "c220ea83378e55f2e4d7f7d83477756d622f79b5b91d1ff4157d5e3f494d2b49";
+    name = "nss-3.133-with-nspr-4.39.tar.gz";
+    url = "https://dev-www.libreoffice.org/src/nss-3.133-with-nspr-4.39.tar.gz";
+    sha256 = "21a9fa95043631db5331ad9202d8c7e7475f7d8d94fdf92c01624563c88502b4";
     md5 = "";
-    md5name = "c220ea83378e55f2e4d7f7d83477756d622f79b5b91d1ff4157d5e3f494d2b49-nss-3.132-with-nspr-4.39.tar.gz";
+    md5name = "21a9fa95043631db5331ad9202d8c7e7475f7d8d94fdf92c01624563c88502b4-nss-3.133-with-nspr-4.39.tar.gz";
   }
   {
     name = "libodfgen-0.1.8.tar.xz";
@@ -798,11 +798,11 @@
     md5name = "37206cf981e8409d048b59ac5839621ea107ff49af72beb9d7769a2f41da8d90-onlineupdate-c003be8b9727672e7d30972983b375f4c200233f-2.tar.xz";
   }
   {
-    name = "openldap-2.7.1.tgz";
-    url = "https://dev-www.libreoffice.org/src/openldap-2.7.1.tgz";
-    sha256 = "253db80f301258ea69cda1184766d57395b836aaabf41157eb0316eb0fac1341";
+    name = "openldap-2.7.2.tgz";
+    url = "https://dev-www.libreoffice.org/src/openldap-2.7.2.tgz";
+    sha256 = "aad731aa22118ff327b9b4ddfc4b6f18ef9476586205da88a532e90940b523d2";
     md5 = "";
-    md5name = "253db80f301258ea69cda1184766d57395b836aaabf41157eb0316eb0fac1341-openldap-2.7.1.tgz";
+    md5name = "aad731aa22118ff327b9b4ddfc4b6f18ef9476586205da88a532e90940b523d2-openldap-2.7.2.tgz";
   }
   {
     name = "openssl-3.5.9.tar.gz";
@@ -868,11 +868,11 @@
     md5name = "4996f0c4f93094719b1ca5c6279b20e588773ba8a247533e486416fb662ddb88-tiff-4.7.2.tar.xz";
   }
   {
-    name = "poppler-26.10.0.tar.xz";
-    url = "https://dev-www.libreoffice.org/src/poppler-26.10.0.tar.xz";
-    sha256 = "6792cb7c69205007ad87d2e936cecc5b3a31fac29ab54ffc3175fdb6b2a6ce35";
+    name = "poppler-26.11.0.tar.xz";
+    url = "https://dev-www.libreoffice.org/src/poppler-26.11.0.tar.xz";
+    sha256 = "41c32680160addf5a8dd7a830e4869c01e9f6bee1abb91e44fabd1ba9d7828fb";
     md5 = "";
-    md5name = "6792cb7c69205007ad87d2e936cecc5b3a31fac29ab54ffc3175fdb6b2a6ce35-poppler-26.10.0.tar.xz";
+    md5name = "41c32680160addf5a8dd7a830e4869c01e9f6bee1abb91e44fabd1ba9d7828fb-poppler-26.11.0.tar.xz";
   }
   {
     name = "poppler-data-0.4.12.tar.gz";
@@ -889,18 +889,18 @@
     md5name = "e1a64a87a46b825b88c082e4518161a47aab53c45694964f8ba1df28f7859f89-postgresql-15.19.tar.bz2";
   }
   {
-    name = "Python-3.13.17.tar.xz";
-    url = "https://dev-www.libreoffice.org/src/Python-3.13.17.tar.xz";
-    sha256 = "6020bd10aff3bf4821be16f088ebb1591beb7b811dcd8fab1da8f7c22a7b27e7";
+    name = "Python-3.13.18.tar.xz";
+    url = "https://dev-www.libreoffice.org/src/Python-3.13.18.tar.xz";
+    sha256 = "abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68";
     md5 = "";
-    md5name = "6020bd10aff3bf4821be16f088ebb1591beb7b811dcd8fab1da8f7c22a7b27e7-Python-3.13.17.tar.xz";
+    md5name = "abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68-Python-3.13.18.tar.xz";
   }
   {
-    name = "quickjs-0.17.0-amalgam.zip";
-    url = "https://dev-www.libreoffice.org/src/quickjs-0.17.0-amalgam.zip";
-    sha256 = "866bad1e2f148b6f8144a4a3d4c3f8a0754495a6920fe56a7dd698cf0ad27f65";
+    name = "quickjs-0.18.0-amalgam.zip";
+    url = "https://dev-www.libreoffice.org/src/quickjs-0.18.0-amalgam.zip";
+    sha256 = "6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e";
     md5 = "";
-    md5name = "866bad1e2f148b6f8144a4a3d4c3f8a0754495a6920fe56a7dd698cf0ad27f65-quickjs-0.17.0-amalgam.zip";
+    md5name = "6c05066a6b62b483e2ba0f83d7a16688c6958182b214bfd693529434cef84a9e-quickjs-0.18.0-amalgam.zip";
   }
   {
     name = "python.3.12.8.nupkg";
@@ -1029,11 +1029,11 @@
     md5name = "67c02f1b74fda33bcc824a310028c100ce2a84b6e63ade46ae1a3258e867a225-y-crdt-0.23.5.tar.gz";
   }
   {
-    name = "zlib-1.3.2.tar.xz";
-    url = "https://dev-www.libreoffice.org/src/zlib-1.3.2.tar.xz";
-    sha256 = "d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3";
+    name = "zlib-1.4.tar.xz";
+    url = "https://dev-www.libreoffice.org/src/zlib-1.4.tar.xz";
+    sha256 = "4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c";
     md5 = "";
-    md5name = "d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3-zlib-1.3.2.tar.xz";
+    md5name = "4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c-zlib-1.4.tar.xz";
   }
   {
     name = "zstd-1.5.7.tar.gz";
